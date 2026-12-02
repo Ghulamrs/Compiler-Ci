@@ -50,6 +50,9 @@ const std::size_t kThreadFrom = 4;
 #ifndef CC1_INCLUDE_DIR
 #define CC1_INCLUDE_DIR ""
 #endif
+#ifndef CC1_WIN_INCLUDE_DIR
+#define CC1_WIN_INCLUDE_DIR ""
+#endif
 
 namespace {
 
@@ -87,14 +90,22 @@ bool directoryHas(const std::string &dir, const char *name) {
 
 }
 
-// **Where the standard headers are, asked in the order a release wants:** $C90_LIB, then lib/
-// beside the binary or one directory up - the installed layout, bin/c90.exe and lib/ - and
-// last the directory compiled in, which names the checkout this was built from and outlives nothing that moves.
+// **Where the standard headers are, asked in the order a release wants:** $C90_LIB, then
+// include/c and include/win beside the binary or one directory up - the C headers c90 shares with
+// cpp11 - then the lib/ an earlier installation has there, and last the directories compiled in,
+// which name the checkout this was built from and outlive nothing that moves.
 void Driver::standardIncludeDirectory(const std::string &argv0) {
     const char *env = std::getenv(program::env("LIB").c_str());
     if (env != nullptr && env[0] != '\0') { searchPath_.push_back(env); return; }
 
     const std::string here = programDirectory(argv0);
+    const std::string shared[2] = { here + "/include", here + "/../include" };
+    for (const std::string &dir : shared) {
+        if (!directoryHas(dir + "/c", "stddef.h")) continue;
+        searchPath_.push_back(dir + "/c");
+        searchPath_.push_back(dir + "/win");
+        return;
+    }
     const std::string candidates[2] = { here + "/lib", here + "/../lib" };
     for (const std::string &dir : candidates) {
         if (!directoryHas(dir, "stddef.h")) continue;
@@ -103,10 +114,11 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
     }
 
     if (CC1_INCLUDE_DIR[0] != '\0') searchPath_.push_back(CC1_INCLUDE_DIR);
+    if (CC1_WIN_INCLUDE_DIR[0] != '\0') searchPath_.push_back(CC1_WIN_INCLUDE_DIR);
 }
 
 // **1.1 is the first version this compiler has had a number for**, numbered with the group rather than on its own - see CLAUDE.md.
-const char *cc1Version() { return "1.4"; }
+const char *cc1Version() { return "1.7"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
@@ -142,8 +154,10 @@ void Driver::usage(char *file) {
         "         object, which clang assembles; 'gnu-elf' for the same code in\n"
         "         an ELF object, as the Linux suites run the Microsoft convention\n"
         "       -g writes a line table, so a debugger can stop on a line of C\n"
-        "         and step through it: DWARF, or CodeView for cdb with -masm=gnu\n"
-        "         on x86_64-windows; not in the MASM spelling\n"
+        "         and step through it: DWARF; on x86_64-windows CodeView for cdb -\n"
+        "         with -masm=gnu through clang, in the MASM spelling as the .FILE and\n"
+        "         .LINE directives GRIDE's masm reads (C90_AS, or the one beside\n"
+        "         this program; ml64 has no such words)\n"
         "       -time reports how long each phase took\n", program::kName, cc1Version(), file);
 }
 
@@ -216,43 +230,69 @@ static std::string findVcvars() {
 // ml64 and link live in Visual Studio and are on PATH only inside a Developer Command Prompt,
 // which an editor launched from Explorer is not - so when the tools are not already reachable
 // the command runs inside a shell that has sourced vcvars64.bat, which sets LIB as well as PATH. Empty when there is nothing to add.
-static std::string developerShell() {
 #ifdef _WIN32
+static std::string developerShell() {
     const char *inside = std::getenv("VCToolsInstallDir");
     if (inside != nullptr && inside[0] != '\0') return std::string();
     static bool asked = false;
     static std::string cached;
     if (!asked) { asked = true; cached = findVcvars(); }
     return cached;
-#else
-    return std::string();
-#endif
 }
+#endif
 
 static std::string lastToolCommand;
 
-// cmd /c strips the first and last quote of a command that has both, so a command whose
-// program is quoted and whose last argument is quoted arrives mangled - '"ml64.exe" ... "x.s"'
-// becomes 'ml64.exe" ... "x.s'. One more pair around the whole thing is what cmd eats instead; the rest of the story is in CLAUDE.md.
-static std::string forCmd(const std::string &command) {
 #ifdef _WIN32
-    return "\"" + command + "\"";
-#else
-    return command;
-#endif
+// The program a command starts: its first word, without the quotes around it.
+static std::string programOf(const std::string &command) {
+    const std::string::size_type start = command.find_first_not_of("\" ");
+    if (start == std::string::npos) return std::string();
+    const std::string::size_type end = command.find_first_of(command[0] == '"' ? "\"" : " ", start);
+    return command.substr(start, end == std::string::npos ? end : end - start);
 }
 
+// **Started directly, not through cmd.exe** (GRIDEx3, 2026-10-20). A machine may have cmd disabled by
+// policy, as the one GRIDE is built on does: there every c90 -c and every link through cmd failed, and an
+// IDE that starts c90 itself had no cmd to lend it. The command line is the one a shell would have been
+// given - the program's quoted path, then its arguments - which CreateProcess reads the same way.
+static int runDirect(const std::string &command) {
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof pi);
+    std::vector<char> line(command.begin(), command.end());
+    line.push_back('\0');
+    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+#endif
+
+// A tool named by its path (GRIDE's own masm and link) is started as it is; only a bare name - Visual
+// Studio's ml64 and link, which reach PATH through vcvars64.bat - runs from a batch file that calls
+// vcvars first, and that takes cmd.
 static int runTool(const std::string &command) {
     lastToolCommand = command;
-    const std::string vcvars = developerShell();
-    if (vcvars.empty()) return std::system(forCmd(command).c_str());
-
 #ifdef _WIN32
+    const bool byPath = programOf(command).find_first_of("/\\") != std::string::npos;
+    const std::string vcvars = byPath ? std::string() : developerShell();
+    if (vcvars.empty()) return runDirect(command);
+
     char folder[MAX_PATH];
     char script[MAX_PATH];
-    if (GetTempPathA(MAX_PATH, folder) == 0) return std::system(forCmd(command).c_str());
+    if (GetTempPathA(MAX_PATH, folder) == 0) return runDirect(command);
     if (GetTempFileNameA(folder, program::kName, 0, script) == 0) {
-        return std::system(forCmd(command).c_str());
+        return runDirect(command);
     }
     // **The reserved name is kept until the script is done**: removed first, a
     // second compiler running at once was handed it and overwrote this script.
@@ -261,7 +301,7 @@ static int runTool(const std::string &command) {
 
     {
         std::ofstream out(batch.c_str());
-        if (!out) { std::remove(script); return std::system(forCmd(command).c_str()); }
+        if (!out) { std::remove(script); return runDirect(command); }
         out << "@echo off\n";
         out << "call \"" << vcvars << "\" >nul 2>&1\n";
         out << command << "\n";
@@ -519,11 +559,19 @@ std::vector<std::pair<std::string, std::string> > Driver::macrosFor() const {
 }
 
 // One assembly file to one object: clang for the GNU spelling, ml64 for MASM.
-std::string Driver::windowsAssemble(const std::string &source, const std::string &object) {
+std::string Driver::windowsAssemble(const std::string &source, const std::string &object) const {
     if (windowsAsmIsGnu())
         return shellQuote(hostGnuAssembler()) + " -target x86_64-pc-windows-msvc -c " +
                shellQuote(source) + " -o " + shellQuote(object);
-    return shellQuote(hostAssembler()) + " /nologo /c /Fo " + shellQuote(object) + " " +
+    // -g in the MASM spelling writes .FILE and .LINE, which GRIDE's masm reads and ml64 refuses:
+    // C90_AS, else the masm beside this program
+    std::string assembler = hostAssembler();
+    const char *env = std::getenv(program::env("AS").c_str());
+    if (debug_ && (env == nullptr || env[0] == '\0')) {
+        const std::string own = besideProgram(program_, "masm.exe");
+        if (!own.empty()) assembler = own;
+    }
+    return shellQuote(assembler) + " /nologo /c /Fo " + shellQuote(object) + " " +
            shellQuote(source);
 }
 
@@ -641,7 +689,7 @@ bool Driver::link() {
         for (const std::string &o : objects) command += " " + shellQuote(o);
 
         command += " libcmt.lib libucrt.lib libvcruntime.lib kernel32.lib"
-                   " legacy_stdio_definitions.lib";
+                   " legacy_stdio_definitions.lib oldnames.lib";
     } else {
         command = shellQuote(hostCompiler());
 
@@ -777,7 +825,9 @@ bool Driver::parseArguments(int argc, char **argv) {
         } else if (std::strcmp(argv[i], "-c") == 0) {
             objectOnly_ = true;
         } else if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("%s\n", bannerLine());
+            // The shape every program of the toolchain answers in (2026-11-12): its name, its number and what it
+            // is, then the copyright on a line of its own. The banner before a compile is bannerLine(), as it was.
+            std::printf("%s %s - ISO C 90 compiler\n\xC2\xA9" "2026 G. R. Akhtar\n", program::kName, cc1Version());
             answered_ = true;
             return false;
         } else if (std::strcmp(argv[i], "-time") == 0) {
@@ -827,6 +877,7 @@ bool Driver::parseArguments(int argc, char **argv) {
                              "as cpp11 writes it; compile with -g alone\n", argv[0]);
         return false;
     }
+
     if (debug_ && !backend_->emitsLineTable()) {
         std::fprintf(stderr,
                      "%s: -g asks where each line of C went, and this compiler "

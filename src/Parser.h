@@ -4,6 +4,7 @@
 #include "Lexer.h"
 #include "Type.h"
 
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -87,6 +88,11 @@ private:
 
     const Source &src_;
     std::vector<Token> tokens_;
+    // Every name a declaration that says `volatile` gives, and every name inside a struct, union or body such a
+    // declaration opens or closes: what a function may reach volatile storage by (Function::touchesVolatile).
+    std::set<std::string> volatileNames_;
+    void collectVolatileNames();
+    bool touchesVolatile(std::size_t from, std::size_t to) const;
     TypeTable &types_;
     const Target &target_;
 
@@ -108,6 +114,7 @@ private:
         return size > structReturnLimit_;
     }
     bool variadicBody_ = false;
+    bool bodyCallsAlloca_ = false;   // the function body being parsed calls `_alloca` (Function::callsAlloca)
 
     std::size_t at_ = 0;
 
@@ -274,6 +281,11 @@ private:
     static const StrLit *stringInitialiser(const Init &in, const Type *type);
 
     void topLevel(Program &program);
+    // The rest of a file-scope declaration list from d, objects and function declarators alike, to its ';'.
+    void fileScopeList(Program &program, Declared d, const Type *base, StorageClass sc,
+                       const Qualifiers &quals, int baseEnum);
+    bool listedFunction(const Declared &d);
+    void freshFileScope();
     StmtPtr block();
     StmtPtr statement();
     StmtPtr statementBody();

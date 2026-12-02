@@ -1,9 +1,13 @@
 #include "../Name.h"
+#include "../Source.h"
 #include "Masm.h"
+#include "CodeView.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <ostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,6 +68,14 @@ bool isReservedInMasm(const std::string &name) {
     return false;
 }
 
+std::string lowered(const std::string &name) {
+    std::string lower;
+    for (char c : name) lower += static_cast<char>(std::tolower(c));
+    return lower;
+}
+
+// `div` is written as an instruction too and given up all the same: the instruction is then its
+// bytes - see finishText.
 bool canUnreserve(const std::string &name) {
     static const char *const kNeverEmitted[] = {
         "fabs","fadd","fchs","fcos","fdiv","fild","finit","fist","fld","fmul",
@@ -71,11 +83,28 @@ bool canUnreserve(const std::string &name) {
         "fsub","ftst","fwait","fxam","fxch",
         nullptr,
     };
-    std::string lower;
-    for (char c : name) lower += static_cast<char>(std::tolower(c));
+    const std::string lower = lowered(name);
+    if (lower == "div" || lower == "dup") return true;      // dup: its fills written out (expandDupFills)
     for (const char *const *p = kNeverEmitted; *p != nullptr; ++p)
         if (lower == *p) return true;
     return false;
+}
+
+int registerNumber(const std::string &r, int *bits) {
+    static const char *const k64[] = { "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi" };
+    static const char *const k32[] = { "eax","ecx","edx","ebx","esp","ebp","esi","edi" };
+    for (int i = 0; i < 8; i++) {
+        if (r == k64[i]) { *bits = 64; return i; }
+        if (r == k32[i]) { *bits = 32; return i; }
+    }
+    if (r.size() < 2 || r[0] != 'r' || !std::isdigit(static_cast<unsigned char>(r[1]))) return -1;
+    std::size_t k = 1;
+    int n = 0;
+    while (k < r.size() && std::isdigit(static_cast<unsigned char>(r[k]))) n = n * 10 + (r[k++] - '0');
+    if (n < 8 || n > 15) return -1;
+    if (k == r.size()) { *bits = 64; return n; }
+    if (r.substr(k) == "d") { *bits = 32; return n; }
+    return -1;
 }
 
 const char *ptrFor(int bytes) {
@@ -164,6 +193,9 @@ std::string MasmSpelling::mangle(const std::string &name) {
         return out;
     }
     if (!isReservedInMasm(name)) return name;
+    // A word this spelling never writes as one (div, dup, the x87 words) is given up and keeps the C name, defined
+    // here or not, as cpp11 spells it; one it writes is renamed where this file defines it.
+    if (canUnreserve(name)) { unreserved_.insert(name); return name; }
     if (defined_.find(name) != defined_.end()) return "$" + name;
     if (!canUnreserve(name))
         give_up(name, "'" + name + "' is a name ml64 reserves and this file "
@@ -252,7 +284,8 @@ void MasmSpelling::ins(const std::string &m, const Op &a, const Op &b) {
 void MasmSpelling::defLabel(const std::string &l) {
     if (seg_ == Code) {
 
-        if (l.compare(0, 3, ".L.") != 0)
+        // internal: the walker's own (.L.), and under -g the function's bounds (.Lfunc.)
+        if (l.compare(0, 3, ".L.") != 0 && l.compare(0, 7, ".Lfunc.") != 0)
             give_up(l, "a label in code that is not an internal one");
         defined_.insert(l);
         o_ += mangle(l); o_ += ":\n";
@@ -264,6 +297,12 @@ void MasmSpelling::defLabel(const std::string &l) {
 }
 
 void MasmSpelling::functionBegin(const std::string &name, bool exported) {
+    inFunction_ = true;
+    function_ = name;
+    lastLoc_.clear();
+    lastLocFile_ = lastLocLine_ = 0;
+    linesRun_.clear();
+    entries_ = 0;
     defined_.insert(name);
     if (exported) exported_.insert(name);
     flushPending();
@@ -278,15 +317,164 @@ void MasmSpelling::prologue(int frameSize) {
     o_ += "  mov rbp, rsp\n";
 
     o_ += "  .SETFRAME rbp, 0\n";
-    if (frameSize > 0) {
+    if (frameSize >= kStackProbeFrom) {
+        // a page or more: probed, as cl does (Spelling.h)
+        o_ += "  mov eax, "; appendNum(o_, frameSize); o_ += '\n';
+        o_ += "  call "; o_ += render(lbl("__chkstk")).text; o_ += '\n';
+        o_ += "  sub rsp, rax\n";
+        o_ += "  .ALLOCSTACK "; appendNum(o_, frameSize); o_ += '\n';
+    } else if (frameSize > 0) {
         o_ += "  sub rsp, "; appendNum(o_, frameSize); o_ += '\n';
         o_ += "  .ALLOCSTACK "; appendNum(o_, frameSize); o_ += '\n';
     }
     o_ += "  .ENDPROLOG\n";
+    if (debug_) { o_ += mangle(CoffSpelling::prologEnd(function_)); o_ += ":\n"; }
 }
 
 void MasmSpelling::functionEnd(const std::string &name) {
+    inFunction_ = false;
+    if (debug_) { o_ += mangle(CoffSpelling::codeEnd(name)); o_ += ":\n"; }
     o_ += mangle(name); o_ += " ENDP\n\n";
+}
+
+// `.FILE n, "path"` names source file n for GRIDE's masm, which writes the CodeView line table
+// from the `.LINE`s; the path arrives absolute (debugFileName).
+void MasmSpelling::fileEntry(int n, const std::string &name) {
+    debug_ = true;
+    o_ += ".FILE "; appendNum(o_, n); o_ += ", \""; o_ += name; o_ += "\"\n";
+}
+
+// Every name in an expression as this spelling writes it: `.Lcv.r3.e-.Lcv.r3.b` and the like.
+std::string MasmSpelling::mangleNames(const std::string &expr) {
+    std::string out;
+    for (std::size_t i = 0; i < expr.size();) {
+        const char c = expr[i];
+        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '$' || c == '?' || c == '@') {
+            std::size_t j = i;
+            while (j < expr.size() && (std::isalnum(static_cast<unsigned char>(expr[j])) || expr[j] == '_' ||
+                                       expr[j] == '.' || expr[j] == '$' || expr[j] == '?' || expr[j] == '@'))
+                j++;
+            out += mangle(expr.substr(i, j - i));
+            i = j;
+        } else {
+            out += c;
+            i++;
+        }
+    }
+    return out;
+}
+
+// **The CodeView writeCodeView makes for clang, in MASM** - one writer of the records, two
+// spellings of them. `.section .debug$S` and `.debug$T` become SEGMENTs GRIDE's masm carries
+// into the object; `.long`, `.short`, `.byte` and `.asciz` its DD, DW and DB; `.secrel32` and
+// `.secidx` SECTIONREL and SECTION; a label its MASM name. The line table, the file checksums and
+// the string table are left to masm, which makes them from the `.LINE`s after these records.
+void MasmSpelling::codeView(const std::string &gnu) {
+    flushPending();
+    std::string open;
+    for (std::size_t at = 0; at < gnu.size();) {
+        std::size_t nl = gnu.find('\n', at);
+        if (nl == std::string::npos) nl = gnu.size();
+        const std::string line = gnu.substr(at, nl - at);
+        at = nl + 1;
+        std::size_t b = line.find_first_not_of(" \t");
+        if (b == std::string::npos) continue;
+        const std::string t = line.substr(b);
+        if (b == 0 && t[t.size() - 1] == ':') {
+            o_ += mangle(t.substr(0, t.size() - 1)); o_ += ":\n";
+            continue;
+        }
+        const std::size_t sp = t.find_first_of(" \t");
+        const std::string d = t.substr(0, sp);
+        const std::string rest = sp == std::string::npos ? std::string() : t.substr(t.find_first_not_of(" \t", sp));
+        if (d == ".section") {
+            if (!open.empty()) o_ += open + " ENDS\n";
+            open = rest.compare(0, 8, ".debug$T") == 0 ? ".debug$T" : ".debug$S";
+            o_ += "\n" + open + " SEGMENT\n";
+        } else if (d == ".p2align") {
+            o_ += "  ALIGN "; appendNum(o_, 1LL << std::atoi(rest.c_str())); o_ += '\n';
+        } else if (d == ".long") {
+            o_ += "  DD " + mangleNames(rest) + "\n";
+        } else if (d == ".short") {
+            o_ += "  DW " + mangleNames(rest) + "\n";
+        } else if (d == ".byte") {
+            o_ += "  DB " + rest + "\n";
+        } else if (d == ".asciz") {
+            // the GNU string's escapes undone, MASM's one escape - a doubled quote - made
+            std::string s;
+            for (std::size_t k = 1; k + 1 < rest.size(); k++) {
+                if (rest[k] == '\\' && k + 2 < rest.size()) k++;
+                if (rest[k] == '"') s += '"';
+                s += rest[k];
+            }
+            o_ += s.empty() ? "  DB 0\n" : "  DB \"" + s + "\", 0\n";
+        } else if (d == ".secrel32") {
+            o_ += "  DD SECTIONREL " + mangleNames(rest) + "\n";
+        } else if (d == ".secidx") {
+            o_ += "  DW SECTION " + mangleNames(rest) + "\n";
+        } else if (d != ".cv_linetable" && d != ".cv_filechecksums" && d != ".cv_stringtable") {
+            give_up(line, "a CodeView directive the MASM spelling has no words for");
+        }
+    }
+    if (!open.empty()) o_ += open + " ENDS\n";
+}
+
+void MasmCodeGen::writeDebug(const std::vector<DwarfFunction> &fns,
+                             const std::vector<DwarfGlobal> &globals) {
+    std::string gnu;
+    writeCodeView(gnu, masmTarget_, codeViewPath(compDir(), lineSource()->files().front() + ".obj"),
+                  fns, globals, *enums_);
+    masm_.codeView(gnu);
+}
+
+// Whether text holds an instruction: a line indented, and not a directive.
+static bool holdsInstruction(const std::string &text) {
+    for (std::size_t at = 0; at < text.size();) {
+        if (text.compare(at, 2, "  ") == 0 && at + 2 < text.size() && text[at + 2] != '.') return true;
+        const std::size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) break;
+        at = nl + 1;
+    }
+    return false;
+}
+
+// `.LINE line, file` before the instructions of a line, as CoffSpelling writes `.cv_loc`: one entry
+// per run of a line, no second run of it in a function (cdb refuses `bp` on a line entered twice),
+// and one no instruction follows replaced by the next. **But the body's start**: a first statement
+// on the entry's own `{` line (a one-line function) is entered again after the prologue and the
+// parameters' stores, so a debugger stops where the parameters are stored (gride-dbg's bodyStart
+// takes a function's second entry of its first line as its body).
+void MasmSpelling::location(int file, int line, int) {
+    if (!inFunction_) return;
+    const bool bodyStart = entries_ == 1 && file == lastLocFile_ && line == lastLocLine_ &&
+                           lastLocAt_ + lastLoc_.size() <= o_.size() && holdsInstruction(o_.substr(lastLocAt_ + lastLoc_.size()));
+    if (!bodyStart) {
+        if (file == lastLocFile_ && line == lastLocLine_) return;
+        if (!linesRun_.insert(std::make_pair(file, line)).second) return;
+    }
+    entries_++;
+    lastLocFile_ = file;
+    lastLocLine_ = line;
+    if (!lastLoc_.empty() && lastLocAt_ + lastLoc_.size() <= o_.size() &&
+        o_.compare(lastLocAt_, lastLoc_.size(), lastLoc_) == 0 &&
+        !holdsInstruction(o_.substr(lastLocAt_ + lastLoc_.size())))
+        o_.erase(lastLocAt_, lastLoc_.size());
+    lastLocAt_ = o_.size();
+    o_ += "  .LINE "; appendNum(o_, line); o_ += ", "; appendNum(o_, file); o_ += '\n';
+    lastLoc_ = o_.substr(lastLocAt_);
+}
+
+std::string MasmCodeGen::debugFileName(const std::string &name) const {
+    const bool absolute = (name.size() > 1 && name[1] == ':') ||
+                          (!name.empty() && (name[0] == '/' || name[0] == '\\'));
+    const std::string full = absolute || compDir().empty() ? name : compDir() + "\\" + name;
+    std::string out;
+    for (char c : full) {
+        if (c == '/') c = '\\';
+        if (c == '"') out += '"';
+        out += c;
+    }
+    return out;
 }
 
 void MasmSpelling::globl(const std::string &name) { exported_.insert(name); }
@@ -331,7 +519,11 @@ void MasmSpelling::dataInt(int size, long long v) {
     items(dir, { std::to_string(v) });
 }
 
+// A symbol's address in data is a reference like one in code: an object or function this file only
+// declares, named in an initialiser and nowhere else (`static char *const t[] = { &foo };`), gets its
+// EXTERN, or masm finds it not defined.
 void MasmSpelling::dataSym(const std::string &sym, long long off) {
+    referenced_.insert(sym);
     std::string t = mangle(sym);
     if (off > 0) t += "+" + std::to_string(off);
     else if (off < 0) t += "-" + std::to_string(-off);
@@ -373,6 +565,86 @@ void MasmSpelling::items(const char *dir, const std::vector<std::string> &it) {
 
 void MasmSpelling::predefine(const std::vector<std::string> &names) {
     for (const std::string &n : names) defined_.insert(n);
+}
+
+// **`div` named a symbol is no instruction in this file**, as in cpp11's backend: NOKEYWORD gives the
+// word up for the whole file, so every `div reg` the code generator wrote becomes its bytes - F7 /6 on
+// the register, REX.W for a 64-bit one and REX.B for r8-r15 - and keeps the text as a comment.
+// **`dup` named a symbol** (2026-11-10, Microsoft's names - `dup` is POSIX's for _dup): NOKEYWORD gives the word up
+// for the file, as it gives `div` up, so a zero fill this spelling wrote as `DB n DUP (0)` - or `(?)` in .DATA? - is
+// written out instead, 32 bytes to a line. Only a file that names dup pays for it.
+static void expandDupFills(std::vector<std::string> &chunks, const std::set<std::string> &unreserved)
+{
+    bool given = false;
+    for (const std::string &u : unreserved) {
+        std::string lower;
+        for (char c : u) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower == "dup") given = true;
+    }
+    if (!given) return;
+    for (std::string &text : chunks) {
+        std::string out;
+        std::size_t at = 0;
+        while (at < text.size()) {
+            std::size_t nl = text.find('\n', at);
+            const std::size_t end = nl == std::string::npos ? text.size() : nl + 1;
+            const std::string line = text.substr(at, end - at);
+            at = end;
+            const std::size_t d = line.find(" DUP (");
+            const std::size_t db = d == std::string::npos ? std::string::npos : line.rfind("DB ", d);
+            if (db == std::string::npos) { out += line; continue; }
+            const std::string head = line.substr(0, db);
+            long long n = std::atoll(line.substr(db + 3, d - db - 3).c_str());
+            const char *fill = line.compare(d + 6, 1, "?") == 0 ? "?" : "0";
+            bool first = true;
+            while (n > 0) {
+                const long long k = n > 32 ? 32 : n;
+                out += first ? head : std::string("  ");
+                out += "DB ";
+                for (long long i = 0; i < k; i++) { if (i != 0) out += ','; out += fill; }
+                out += '\n';
+                n -= k;
+                first = false;
+            }
+        }
+        text.swap(out);
+    }
+}
+void MasmSpelling::finishText(std::vector<std::string> &chunks) {
+    expandDupFills(chunks, unreserved_);
+    bool given = false;
+    for (const std::string &u : unreserved_)
+        if (lowered(u) == "div") given = true;
+    if (!given) return;
+
+    for (std::string &text : chunks) {
+        std::string out;
+        std::size_t at = 0;
+        while (at < text.size()) {
+            std::size_t nl = text.find('\n', at);
+            const std::size_t end = nl == std::string::npos ? text.size() : nl + 1;
+            const std::string line = text.substr(at, end - at);
+            at = end;
+            if (line.compare(0, 6, "  div ") != 0) { out += line; continue; }
+            std::string reg = line.substr(6);
+            while (!reg.empty() && (reg.back() == '\n' || reg.back() == '\r' || reg.back() == ' ')) reg.pop_back();
+            int bits = 0;
+            const int n = registerNumber(reg, &bits);
+            if (n < 0)
+                give_up(line, "'div' names a symbol in this file, so its instruction is written as "
+                              "bytes, and these bytes are for a 64- or 32-bit register only");
+            char bytes[64];
+            const int rex = (bits == 64 ? 0x48 : 0x40) | (n >= 8 ? 1 : 0);
+            const int modrm = 0xC0 | (6 << 3) | (n & 7);
+            if (rex != 0x40) std::snprintf(bytes, sizeof bytes, "  DB 0%02XH, 0F7H, 0%02XH", rex, modrm);
+            else             std::snprintf(bytes, sizeof bytes, "  DB 0F7H, 0%02XH", modrm);
+            out += bytes;
+            out += "  ; div ";
+            out += reg;
+            out += '\n';
+        }
+        text.swap(out);
+    }
 }
 
 void MasmSpelling::preamble(std::ostream &sink) {

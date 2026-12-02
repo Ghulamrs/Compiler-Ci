@@ -77,6 +77,8 @@ private:
 
     [[noreturn]] void fail(int fileIndex, int lineNo, const std::string &line,
                            std::size_t column, const std::string &message) const;
+    void warn(int fileIndex, int lineNo, const std::string &line,
+              std::size_t column, const std::string &message) const;     // the same place, and the compile goes on
 
     static std::string directoryOf(const std::string &path);
 

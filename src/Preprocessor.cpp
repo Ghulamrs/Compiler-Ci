@@ -102,6 +102,16 @@ void Preprocessor::fail(int fileIndex, int lineNo, const std::string &line,
     std::exit(1);
 }
 
+void Preprocessor::warn(int fileIndex, int lineNo, const std::string &line,
+                        std::size_t column, const std::string &message) const {
+    if (column > line.size()) column = line.size();
+    std::string head = files_[fileIndex] + ":" + std::to_string(lineNo) + ": ";
+    std::string text = head + line + "\n";
+    text.append(head.size() + column, ' ');
+    text += "^ warning: " + message + "\n";
+    std::fwrite(text.data(), 1, text.size(), stderr);
+}
+
 bool Preprocessor::parentEmitting() const {
     for (std::size_t i = 0; i + 1 < conds_.size(); i++)
         if (!conds_[i].active) return false;
@@ -877,7 +887,26 @@ void Preprocessor::directive(const std::string &line, int fileIndex, int lineNo)
         return;
     }
 
-    if (what == "pragma") return;
+    if (what == "pragma") {
+        // 1.4: `#pragma pack` is refused for the C6747, as cpp11 refuses it - its loads are aligned only, and a packed
+        // structure laid out unpacked reads every field after the first from the wrong byte (the electrical
+        // engineer's trial of cpp11 1.83: a UART frame overlaid by a struct, sizeof 6 where TI's cl6x gives 5).
+        // TI's placement and alignment pragmas are ignored, as every other pragma is, but said.
+        const std::string p = trim(stripComments(rest));
+        std::size_t e = 0;
+        while (e < p.size() && identCont(p[e])) e++;
+        const std::string word = p.substr(0, e);
+        if (word == "pack" && macros_.count("__TMS320C6X__") != 0)
+            fail(fileIndex, lineNo, line, nameStart, "'#pragma pack' is not supported for the C6747: its loads are "
+                 "aligned only, and c90 does not pack a structure - read the bytes one by one instead");
+        if (word == "DATA_ALIGN")
+            warn(fileIndex, lineNo, line, nameStart, "'#pragma DATA_ALIGN' is TI's, and c90 ignores it - C90 has no "
+                 "way to align an object further; build that object with cpp11 and alignas(N)");
+        else if (word == "DATA_SECTION" || word == "CODE_SECTION")
+            warn(fileIndex, lineNo, line, nameStart, "'#pragma " + word + "' is TI's, and c90 ignores it - GRIDE's link "
+                 "puts every section in one memory; a board's placement needs TI's linker command file and TI's link");
+        return;
+    }
     if (what.empty()) return;
 
     fail(fileIndex, lineNo, line, nameStart, "unknown directive '#" + what + "'");

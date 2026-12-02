@@ -18,8 +18,18 @@ bool Parser::consume(const char *s) {
 }
 
 void Parser::expect(const char *s) {
-    if (!peek().is(s))
-        src_.fail(peek().pos, std::string("expected '") + s + "'");
+    if (!peek().is(s)) {
+        // A missing ';' is said where it belongs - just after the token before it, when that token ends its line
+        // (as cpp11 says it) - not at the start of the next statement, a line further down.
+        std::size_t pos = peek().pos;
+        if (std::strcmp(s, ";") == 0 && at_ > 0) {
+            const Token &before = tokens_[at_ - 1];
+            Source::Place a = src_.locate(before.pos), b = src_.locate(pos);
+            if (a.file != b.file || a.line != b.line)
+                pos = before.pos + (before.text.empty() ? 1 : before.text.size());
+        }
+        src_.fail(pos, std::string("expected '") + s + "'");
+    }
     at_++;
 }
 
@@ -847,8 +857,16 @@ ExprPtr Parser::primary(Program *program) {
                            "reaches a variadic function, so va_arg cannot ask "
                            "for it - ask for '" + promotes + "'");
 
-        if (want->isStructOrUnion() || want->isArray())
-            src_.fail(pos, "va_arg of an aggregate is not supported yet");
+        // C90 7.8.1.2 takes any object type whose pointer is `type *`: a structure or union too. The C6747 reads it
+        // through the pointer its caller passed and Windows x64 from its slot, or through the pointer there when
+        // it is not 1, 2, 4 or 8 bytes (1.4: refused everywhere until then; the electrical engineer's trial of
+        // cpp11 1.83 met it in a C program for the C6747). The System V and Darwin argument areas are not done.
+        if (want->isArray())
+            src_.fail(pos, "va_arg of an array is not one: '" + want->describe() + " *' is not the type of a pointer "
+                           "to it, as C90 7.8.1.2 asks - the array arrived as a pointer, so ask for that");
+        const std::string arch = target_.name();
+        if (want->isStructOrUnion() && arch != "tms6747" && arch != "x86_64-windows")
+            src_.fail(pos, "va_arg of a structure or union is not supported yet for " + arch);
 
         ExprPtr n(new VaArg(std::move(list)));
         n->setType(want);
@@ -1591,8 +1609,13 @@ ExprPtr Parser::finishCall(const std::string &name, ExprPtr callee,
         if (args[i]->type()->isStructOrUnion())
             argSlots[i] = allocateFrameSlot(args[i]->type());
 
-    ExprPtr n(new Call(name, std::move(callee), std::move(args), variadic, slot,
-                       named, std::move(argSlots)));
+    // **`_alloca` and `alloca` are the compiler's own**, as cl's are: <malloc.h> declares `void *_alloca(size_t)` and
+    // spells alloca as it, and each backend lowers the call where it stands (docs\Runtime_Design.md 9.4).
+    const bool stackBlock = callee == nullptr && args.size() == 1 && returns->isPointer() &&
+                            (name == "_alloca" || name == "alloca");
+    Call *call = new Call(name, std::move(callee), std::move(args), variadic, slot, named, std::move(argSlots));
+    if (stackBlock) { call->setAlloca(); bodyCallsAlloca_ = true; }
+    ExprPtr n(call);
     n->setType(returns);
     return n;
 }
@@ -2613,6 +2636,121 @@ StmtPtr Parser::statementBody() {
     return StmtPtr(new ExprStmt(std::move(e)));
 }
 
+// The scope a file-scope declaration starts in - no locals, one block, a frame of nothing - where a
+// function declarator's parameters are declared.
+void Parser::freshFileScope() {
+    locals_.clear();
+    fnVars_.clear();
+    scopeStarts_.clear();
+    blocks_.clear();
+    blockStack_.clear();
+    blocks_.push_back(0);
+    blockStack_.push_back(0);
+    enterScope();
+    frameSize_ = 0;
+}
+
+// A function declarator met in a file-scope declaration list - `int x, f(int), *g(void);`, or a name
+// whose type is a function typedef - declared, never defined, from its parameter types alone, as a
+// block's are (blockFunctionDeclaration). False, with nothing read, for an object's declarator.
+bool Parser::listedFunction(const Declared &d) {
+    if (d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) {
+        std::vector<const Type *> ps(d.type->params());
+        declareFunction(d.name, d.type->returns(), ps, d.type->isVariadicFn(), false, d.pos);
+        return true;
+    }
+    if (!peek().is("(") && d.paramsAt == 0) return false;
+    std::size_t resumeAt = 0;
+    if (d.paramsAt != 0) {
+        resumeAt = at_;
+        at_ = d.paramsAt;
+    }
+    std::vector<const Type *> params;
+    bool variadic = false;
+    parameterTypes(params, variadic);
+    if (resumeAt != 0) at_ = resumeAt;
+    declareFunction(d.name, d.type, params, variadic, false, d.pos);
+    return true;
+}
+
+// A file-scope declaration list from d to its ';': objects, and function declarators among them.
+void Parser::fileScopeList(Program &program, Declared d, const Type *base, StorageClass sc,
+                           const Qualifiers &quals, int baseEnum) {
+    for (;;) {
+        if (listedFunction(d)) {
+            if (peek().is("{"))
+                src_.fail(peek().pos, "'" + d.name + "' has a body inside a declaration list - a "
+                                      "function definition stands on its own");
+            if (!consume(",")) break;
+            d = declarator(base);
+            continue;
+        }
+        if (d.type->isVoid()) src_.fail(d.pos, "'" + d.name + "' cannot have type void");
+
+        std::vector<GlobalPiece> pieces;
+        bool hasInit = false;
+        if (consume("=")) {
+            Init in = parseInitialiser();
+            if (d.type->isArray() && d.type->length() < 0)
+                d.type = types_.arrayOf(d.type->pointee(),
+                                        inferredLength(in, d.type->pointee(), d.pos));
+            flattenInit(d.type, in, 0, pieces);
+            hasInit = true;
+        } else if (d.type->isArray() && d.type->length() < 0 &&
+                   sc != StorageExtern) {
+            src_.fail(d.pos, "'" + d.name + "' has no length and no initialiser "
+                             "to take one from");
+        }
+
+        if (GlobalSym *prev = findGlobalToUpdate(d.name)) {
+            const Type *both = composite(prev->type, d.type);
+            if (both == nullptr)
+                src_.fail(d.pos, "'" + d.name + "' was already declared as '" +
+                                 prev->type->describe() + "', not '" +
+                                 d.type->describe() + "'");
+
+            prev->type = both;
+            d.type = both;
+            if (hasInit && prev->hasInit)
+                src_.fail(d.pos, "'" + d.name + "' is given an initialiser twice");
+            if (hasInit) prev->hasInit = true;
+
+            if (sc != StorageExtern) {
+                if (!prev->emitted) {
+                    prev->emitted = true;
+                    program.globals.push_back(Global{ d.name, d.type, pieces,
+                                                      hasInit, sc == StorageStatic,
+                                                      prev->isConst });
+                    program.globals.back().enumType = enumOf(d.type, base, baseEnum);
+                } else {
+                    for (Global &g : program.globals)
+                        if (g.name == d.name) {
+                            g.type = both;
+                            if (hasInit) { g.init = pieces; g.hasInit = true; }
+                            break;
+                        }
+                }
+            }
+            if (!consume(",")) break;
+            d = declarator(base);
+            continue;
+        }
+
+        globalIndex_[d.name] = globals_.size();
+        bool objectIsConst = d.objectIsConst(quals.isConst);
+        globals_.push_back(GlobalSym{ d.name, d.type, objectIsConst,
+                                      sc != StorageExtern, hasInit });
+        if (sc != StorageExtern)
+            program.globals.push_back(Global{ d.name, d.type, std::move(pieces),
+                                              hasInit, sc == StorageStatic,
+                                              objectIsConst });
+        if (sc != StorageExtern) program.globals.back().enumType = enumOf(d.type, base, baseEnum);
+        if (!consume(",")) break;
+        d = declarator(base);
+    }
+    expect(";");
+}
+
 void Parser::topLevel(Program &program) {
     // File scope, so a typedef here is judged against the whole file. The stack is cleared HERE
     // rather than beside scopeStarts_.clear() below, because the typedef branch returns before
@@ -2644,15 +2782,7 @@ void Parser::topLevel(Program &program) {
         return;
     }
 
-    locals_.clear();
-    fnVars_.clear();
-    scopeStarts_.clear();
-    blocks_.clear();
-    blockStack_.clear();
-    blocks_.push_back(0);
-    blockStack_.push_back(0);
-    enterScope();
-    frameSize_ = 0;
+    freshFileScope();
     Declared d = declarator(base);
 
     if (d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) {
@@ -2663,76 +2793,16 @@ void Parser::topLevel(Program &program) {
             src_.fail(d.pos, "'" + d.name + "' cannot be *defined* through a "
                              "typedef - the body has no names for the "
                              "parameters; write the parameter list out");
+        if (consume(",")) {
+            fileScopeList(program, declarator(base), base, sc, quals, baseEnum);
+            return;
+        }
         expect(";");
         return;
     }
 
     if (!peek().is("(") && d.paramsAt == 0) {
-        for (;;) {
-            if (d.type->isVoid()) src_.fail(d.pos, "'" + d.name + "' cannot have type void");
-
-            std::vector<GlobalPiece> pieces;
-            bool hasInit = false;
-            if (consume("=")) {
-                Init in = parseInitialiser();
-                if (d.type->isArray() && d.type->length() < 0)
-                    d.type = types_.arrayOf(d.type->pointee(),
-                                            inferredLength(in, d.type->pointee(), d.pos));
-                flattenInit(d.type, in, 0, pieces);
-                hasInit = true;
-            } else if (d.type->isArray() && d.type->length() < 0 &&
-                       sc != StorageExtern) {
-                src_.fail(d.pos, "'" + d.name + "' has no length and no initialiser "
-                                 "to take one from");
-            }
-
-            if (GlobalSym *prev = findGlobalToUpdate(d.name)) {
-                const Type *both = composite(prev->type, d.type);
-                if (both == nullptr)
-                    src_.fail(d.pos, "'" + d.name + "' was already declared as '" +
-                                     prev->type->describe() + "', not '" +
-                                     d.type->describe() + "'");
-
-                prev->type = both;
-                d.type = both;
-                if (hasInit && prev->hasInit)
-                    src_.fail(d.pos, "'" + d.name + "' is given an initialiser twice");
-                if (hasInit) prev->hasInit = true;
-
-                if (sc != StorageExtern) {
-                    if (!prev->emitted) {
-                        prev->emitted = true;
-                        program.globals.push_back(Global{ d.name, d.type, pieces,
-                                                          hasInit, sc == StorageStatic,
-                                                          prev->isConst });
-                        program.globals.back().enumType = enumOf(d.type, base, baseEnum);
-                    } else {
-                        for (Global &g : program.globals)
-                            if (g.name == d.name) {
-                                g.type = both;
-                                if (hasInit) { g.init = pieces; g.hasInit = true; }
-                                break;
-                            }
-                    }
-                }
-                if (!consume(",")) break;
-                d = declarator(base);
-                continue;
-            }
-
-            globalIndex_[d.name] = globals_.size();
-            bool objectIsConst = d.objectIsConst(quals.isConst);
-            globals_.push_back(GlobalSym{ d.name, d.type, objectIsConst,
-                                          sc != StorageExtern, hasInit });
-            if (sc != StorageExtern)
-                program.globals.push_back(Global{ d.name, d.type, std::move(pieces),
-                                                  hasInit, sc == StorageStatic,
-                                                  objectIsConst });
-            if (sc != StorageExtern) program.globals.back().enumType = enumOf(d.type, base, baseEnum);
-            if (!consume(",")) break;
-            d = declarator(base);
-        }
-        expect(";");
+        fileScopeList(program, d, base, sc, quals, baseEnum);
         return;
     }
 
@@ -2803,6 +2873,15 @@ void Parser::topLevel(Program &program) {
         declareFunction(d.name, d.type, params, variadic, false, d.pos);
         return;
     }
+    // **A prototype a declaration list goes on from**: `double cbrt(double), hypot(double, double);`.
+    // C90 6.5 lets one declaration carry any number of declarators, functions among them; only a
+    // definition stands alone. The names this one gave its parameters leave with its scope.
+    if (consume(",")) {
+        declareFunction(d.name, d.type, params, variadic, false, d.pos);
+        freshFileScope();
+        fileScopeList(program, declarator(base), base, sc, quals, baseEnum);
+        return;
+    }
     if (sawUnnamed)
         src_.fail(unnamedParam, "a parameter of a definition needs a name - "
                                 "a prototype may leave it out, a body cannot");
@@ -2828,7 +2907,10 @@ void Parser::topLevel(Program &program) {
     variadicBody_ = variadic;
 
     atFunctionBody_ = true;
+    bodyCallsAlloca_ = false;
+    const std::size_t bodyFrom = at_;
     StmtPtr body = block();
+    const bool touches = touchesVolatile(bodyFrom, at_);
     resolveGotos();
     variadicBody_ = false;
 
@@ -2839,11 +2921,48 @@ void Parser::topLevel(Program &program) {
                                          variadic, regSaveSlot, d.pos,
                                          std::move(fnVars_)));
     program.functions.back().setBlocks(std::move(blocks_));
+    program.functions.back().setTouchesVolatile(touches);
+    program.functions.back().setCallsAlloca(bodyCallsAlloca_);
+}
+
+// **What may be volatile, by the tokens**, since the types do not say: a declaration - the tokens between two of
+// `;`, `{` and `}` - that writes `volatile` gives all its names, and so does every declaration inside the braces it
+// opens and the one that follows their close (`typedef volatile struct { int ctl; } Regs;` gives ctl and Regs). It
+// says too much, never too little: a name it gives that is also used for something plain costs that function its
+// scheduling, not its correctness.
+void Parser::collectVolatileNames() {
+    std::vector<bool> region(1, false);
+    std::vector<std::size_t> names;
+    bool marked = false, afterClose = false;
+    for (std::size_t k = 0; k < tokens_.size() && tokens_[k].kind != TokenKind::End; k++) {
+        const Token &t = tokens_[k];
+        if (t.kind == TokenKind::Keyword && t.text == "volatile") { marked = true; continue; }
+        if (t.kind == TokenKind::Ident) { names.push_back(k); continue; }
+        if (t.kind != TokenKind::Punct || !(t.is(";") || t.is("{") || t.is("}"))) continue;
+        const bool take = marked || region.back() || afterClose;
+        if (take) for (std::size_t n : names) volatileNames_.insert(tokens_[n].text);
+        names.clear();
+        afterClose = false;
+        if (t.is("{")) region.push_back(take);
+        else if (t.is("}")) { afterClose = region.back(); if (region.size() > 1) region.pop_back(); }
+        marked = false;
+    }
+}
+
+// Whether tokens [from, to) - a function's body - write `volatile` or name what may be volatile.
+bool Parser::touchesVolatile(std::size_t from, std::size_t to) const {
+    for (std::size_t k = from; k < to && k < tokens_.size(); k++) {
+        const Token &t = tokens_[k];
+        if (t.kind == TokenKind::Keyword && t.text == "volatile") return true;
+        if (t.kind == TokenKind::Ident && volatileNames_.count(t.text) != 0) return true;
+    }
+    return false;
 }
 
 Program Parser::parse() {
     Program program;
     current_ = &program;
+    collectVolatileNames();
     while (peek().kind != TokenKind::End)
         topLevel(program);
     if (program.functions.empty())

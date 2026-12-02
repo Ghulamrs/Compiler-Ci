@@ -99,9 +99,20 @@ TARGET   = $(BINDIR)/$(PROGRAM).exe
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
+# cpp11's C6000 scheduler, one source for both compilers (c90's tms6747 -O1 and -O2): compiled in
+# from cpp11's folder beside this one, where src/backend/Tms6747.cpp includes its header from.
+CPP11DIR ?= ../C++Optimize
+C6XSRCS   = $(CPP11DIR)/src/optimizer/C6xSched.cpp $(CPP11DIR)/src/optimizer/C6xPipe.cpp
+C6XOBJS   = $(OBJDIR)/cpp11/C6xSched.o $(OBJDIR)/cpp11/C6xPipe.o
+DEPS     += $(C6XOBJS:.o=.d)
+
+$(TARGET): $(OBJS) $(C6XOBJS)
 	@mkdir -p $(BINDIR)
-	$(CXX) $(CXXFLAGS) -o $@ $(OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(C6XOBJS)
+
+$(OBJDIR)/cpp11/%.o: $(CPP11DIR)/src/optimizer/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 # -MMD -MP writes obj/X.d beside obj/X.o saying which headers went into it, and
 # -include below reads them back. That replaces a rule that made every object
