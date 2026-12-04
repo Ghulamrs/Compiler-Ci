@@ -1,7 +1,7 @@
 ©2026 G. R. Akhtar - ISO C 90
-Release seal, version 1.8, sealed 04-12-2026
+Release seal, version 1.10, sealed 04-12-2026
 Written by tools/seal; check it with `tools/seal check`.
-CRC32  size  file - 54 files, seal 9A14B14D
+CRC32  size  file - 54 files, seal 816C4DE2
 ------------------------------------------------------------------
 65B6BFC3      2538  lib/assert.h
 978C1DCB      1245  lib/ctype.h
@@ -20,17 +20,17 @@ F4D14491      2432  lib/stdlib.h
 789D7D34      2214  lib/string.h
 D822292C      3007  lib/time.h
 8C8B02D6      1547  msvc/compat/unistd.h
-2AAF28A6     17805  src/Ast.h
-BDC653DA     45718  src/Driver.cpp
-D6E2C689      2738  src/Driver.h
+9157DCCF     18157  src/Ast.h
+B634B1A9     51078  src/Driver.cpp
+F5D917DF      3272  src/Driver.h
 1424D482      8857  src/Lexer.cpp
 779AEACA       994  src/Lexer.h
 7DBE9C6A       483  src/Name.h
-27F9C805    114777  src/Parser.cpp
-1E48D018     12592  src/Parser.h
-CF44AB7F     38020  src/Preprocessor.cpp
+F78E1104    117653  src/Parser.cpp
+EECC56D9     13325  src/Parser.h
+149AE76B     39991  src/Preprocessor.cpp
 7C9FCD52      3068  src/Preprocessor.h
-55ADD57E      7519  src/Source.cpp
+5F9446EC      7524  src/Source.cpp
 181237A8      1017  src/Source.h
 F8A291F9      8202  src/Type.cpp
 D72212CA      4319  src/Type.h
@@ -48,7 +48,7 @@ B7B54FCF     63705  src/backend/Optimizer.cpp
 F0EDE2CA      8795  src/backend/Optimizer.h
 6E10DFEC      7435  src/backend/Spelling.cpp
 A16EF97F      8322  src/backend/Spelling.h
-72AE7618     66816  src/backend/Tms6747.cpp
+B2783A25     69737  src/backend/Tms6747.cpp
 7749CC84      7806  src/backend/Tms6747.h
 B1590834      6271  src/backend/Walker.cpp
 88AC8B5F      3178  src/backend/Walker.h

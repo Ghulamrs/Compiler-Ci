@@ -512,6 +512,10 @@ public:
     // Whether the body calls `_alloca` (Call::isAlloca): its stack pointer moves while it runs.
     bool callsAlloca() const { return alloca_; }
     void setCallsAlloca(bool a) { alloca_ = a; }
+    // TI's `interrupt` (1.10): 0 an ordinary function, 1 an interrupt service routine - entered from the vector
+    // table, every register a C function may change saved, the return through IRP - 2 the NMI's, through NRP.
+    int interrupt() const { return interrupt_; }
+    void setInterrupt(int kind) { interrupt_ = kind; }
 private:
     std::string name_;
     const Type *returns_;
@@ -527,6 +531,7 @@ private:
     std::vector<int> blocks_;
     bool volatile_ = false;
     bool alloca_ = false;
+    int interrupt_ = 0;
 };
 
 struct GlobalPiece {

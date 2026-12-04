@@ -905,6 +905,29 @@ void Preprocessor::directive(const std::string &line, int fileIndex, int lineNo)
         else if (word == "DATA_SECTION" || word == "CODE_SECTION")
             warn(fileIndex, lineNo, line, nameStart, "'#pragma " + word + "' is TI's, and c90 ignores it - GRIDE's link "
                  "puts every section in one memory; a board's placement needs TI's linker command file and TI's link");
+        // 1.9: TI's INTERRUPT makes the function an interrupt service routine - what it uses saved, the return
+        // through IRP, NRP for NMI_INTERRUPT. Read and dropped, as it was, it left an ordinary function: B B3 at its
+        // end and A3, A4 and A6 written over under the interrupted code, with nothing said (the trial of
+        // declarations against CCS 7.4, 2026-12-04). The keyword `interrupt` is refused; so is this, where the
+        // code is the C6747's. On another target no interrupt comes, and the function is what it reads as.
+        // 1.10: and now it is one. The pragma becomes the prototype the keyword would have written -
+        // `__interrupt void isr(void);` - which the parser reads as it reads `interrupt void isr(void);`: the function
+        // of that name, defined anywhere in the file, is entered from the vector table and returns through IRP.
+        else if (word == "INTERRUPT" || word == "NMI_INTERRUPT") {
+            if (macros_.count("__TMS320C6X__") != 0) {
+                const std::string arg = trim(p.substr(e));
+                std::string name = arg.size() >= 2 && arg[0] == '(' && arg[arg.size() - 1] == ')' ? trim(arg.substr(1, arg.size() - 2)) : std::string();
+                bool good = !name.empty() && !(name[0] >= '0' && name[0] <= '9');
+                for (char c : name) if (!identCont(c)) good = false;
+                if (!good)
+                    fail(fileIndex, lineNo, line, nameStart, "'#pragma " + word + "' takes the function's name in "
+                         "parentheses: #pragma " + word + "(isr)");
+                emitLine((word == "INTERRUPT" ? "__interrupt void " : "__nmi_interrupt void ") + name + "(void);", fileIndex, lineNo);
+                return;
+            }
+            warn(fileIndex, lineNo, line, nameStart, "'#pragma " + word + "' is TI's, and c90 ignores it - the "
+                 "function is an ordinary one here, not an interrupt service routine");
+        }
         return;
     }
     if (what.empty()) return;

@@ -300,6 +300,16 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
         if (consume("volatile")) { quals->isVolatile = true; continue; }
         if (consume("register")) { *storage = StorageRegister; continue; }
         if (consume("auto"))     { *storage = StorageAuto; continue; }
+        if (interruptAllowed_ && peek().kind == TokenKind::Ident && interruptWord(peek().text) != 0 &&
+            findTypedef(peek().text) == nullptr) {
+            // the specifier only where more of the declaration follows it: `int interrupt;` is a variable still
+            const Token &next = peekAt(1);
+            static const char *const more[] = { "void", "char", "short", "int", "long", "signed", "unsigned", "float", "double",
+                                                "struct", "union", "enum", "const", "volatile", "static", "extern" };
+            bool follows = next.kind == TokenKind::Ident && (findTypedef(next.text) != nullptr || interruptWord(next.text) != 0);
+            for (const char *k : more) if (next.is(k)) follows = true;
+            if (follows) { interruptSpec_ = interruptWord(peek().text); at_++; continue; }
+        }
         break;
     }
 
@@ -2759,14 +2769,26 @@ void Parser::topLevel(Program &program) {
     StorageClass sc;
     Qualifiers quals;
     std::size_t scPos = peek().pos;
+    interruptSpec_ = 0;
+    interruptAllowed_ = true;
     const Type *base = specifiers(&sc, &quals);
+    interruptAllowed_ = false;
     const int baseEnum = lastEnum_;
+    // `void interrupt isr(void)`: TI takes the word between the type and the name as well
+    if (peek().kind == TokenKind::Ident && interruptWord(peek().text) != 0 && peekAt(1).kind == TokenKind::Ident) {
+        interruptSpec_ = interruptWord(peek().text);
+        at_++;
+    }
+    const int isr = interruptSpec_;
+    static const char *const kIsrOnly = "'interrupt' is for a function at file scope that returns void and takes "
+                                        "nothing - an interrupt service routine - and this is not one";
 
     if (peek().is(";")) { at_++; return; }
 
     if (sc == StorageRegister)
         src_.fail(scPos, "'register' is a storage class for a local or a "
                          "parameter, and this is file scope");
+    if (isr != 0 && sc == StorageTypedef) src_.fail(scPos, kIsrOnly);
     if (sc == StorageAuto)
         src_.fail(scPos, "'auto' is a storage class for a local, and this is "
                          "file scope - every object here has static duration");
@@ -2785,6 +2807,8 @@ void Parser::topLevel(Program &program) {
     freshFileScope();
     Declared d = declarator(base);
 
+    if (isr != 0 && ((d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) || (!peek().is("(") && d.paramsAt == 0)))
+        src_.fail(d.pos, kIsrOnly);
     if (d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) {
         std::vector<const Type *> ps(d.type->params());
         declareFunction(d.name, d.type->returns(), ps,
@@ -2869,6 +2893,16 @@ void Parser::topLevel(Program &program) {
                   (fn ? "int (*f(void))(void)" : "int (*f(void))[3]") + "'");
     }
 
+    if (isr != 0) {
+        if (!d.type->isVoid())
+            src_.fail(d.pos, "an interrupt service routine returns nothing: '" + d.name + "' must be void");
+        if (!params.empty() || variadic)
+            src_.fail(d.pos, "an interrupt service routine takes no arguments: write '" + d.name + "(void)'");
+        std::map<std::string, int>::const_iterator was = interruptFns_.find(d.name);
+        if (was != interruptFns_.end() && was->second != isr)
+            src_.fail(d.pos, "'" + d.name + "' is declared both an interrupt service routine and the NMI's");
+        interruptFns_[d.name] = isr;
+    }
     if (consume(";")) {
         declareFunction(d.name, d.type, params, variadic, false, d.pos);
         return;
@@ -2923,6 +2957,16 @@ void Parser::topLevel(Program &program) {
     program.functions.back().setBlocks(std::move(blocks_));
     program.functions.back().setTouchesVolatile(touches);
     program.functions.back().setCallsAlloca(bodyCallsAlloca_);
+    {
+        // declared so here, on a prototype before, or by #pragma INTERRUPT
+        std::map<std::string, int>::const_iterator k = interruptFns_.find(d.name);
+        if (k != interruptFns_.end()) {
+            if (!d.type->isVoid() || !program.functions.back().params().empty() || variadic)
+                src_.fail(d.pos, "'" + d.name + "' was declared an interrupt service routine, which returns nothing and "
+                                 "takes no arguments");
+            program.functions.back().setInterrupt(k->second);
+        }
+    }
 }
 
 // **What may be volatile, by the tokens**, since the types do not say: a declaration - the tokens between two of

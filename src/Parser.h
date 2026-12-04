@@ -4,6 +4,7 @@
 #include "Lexer.h"
 #include "Type.h"
 
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -167,6 +168,17 @@ private:
     struct LabelDef { std::string name; std::size_t pos; };
     std::vector<LabelDef> labels_;
     std::vector<LabelDef> gotos_;
+
+    // **TI's `interrupt`** (1.10). A name to ISO C, and it stays one: it is the function specifier only at file
+    // scope, where a declaration's type is still to come after it (`interrupt void isr(void)`), or stands between
+    // the type and the name (`void interrupt isr(void)`). interruptFns_ is every function so declared - by the
+    // word or by #pragma INTERRUPT, which the preprocessor turns into such a prototype - 1 for IRP, 2 for the NMI.
+    static int interruptWord(const std::string &w) {
+        return w == "interrupt" || w == "__interrupt" ? 1 : w == "__nmi_interrupt" ? 2 : 0;
+    }
+    bool interruptAllowed_ = false;
+    int interruptSpec_ = 0;
+    std::map<std::string, int> interruptFns_;
 
     const Token &peek() const { return tokens_[at_]; }
     const Token &peekAt(std::size_t n) const;
