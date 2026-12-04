@@ -1,7 +1,7 @@
 ©2026 G. R. Akhtar - ISO C 90
-Release seal, version 1.7, sealed 02-12-2026
+Release seal, version 1.8, sealed 04-12-2026
 Written by tools/seal; check it with `tools/seal check`.
-CRC32  size  file - 54 files, seal 6F00D609
+CRC32  size  file - 54 files, seal 9A14B14D
 ------------------------------------------------------------------
 65B6BFC3      2538  lib/assert.h
 978C1DCB      1245  lib/ctype.h
@@ -21,7 +21,7 @@ F4D14491      2432  lib/stdlib.h
 D822292C      3007  lib/time.h
 8C8B02D6      1547  msvc/compat/unistd.h
 2AAF28A6     17805  src/Ast.h
-D3B5D5FA     45718  src/Driver.cpp
+BDC653DA     45718  src/Driver.cpp
 D6E2C689      2738  src/Driver.h
 1424D482      8857  src/Lexer.cpp
 779AEACA       994  src/Lexer.h
@@ -58,4 +58,4 @@ CCC64C6F      3555  src/backend/X86_64Windows.cpp
 3C4167CA      1346  src/backend/X86_64Windows.h
 2D5FF95D      1133  src/main.cpp
 ------------------------------------------------------------------
-Sealed on 02-12-2026
+Sealed on 04-12-2026
