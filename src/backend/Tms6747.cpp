@@ -364,6 +364,10 @@ std::string Tms6747::userLabel(const std::string &name) const {
 }
 void Tms6747::defineLabel(const std::string &l) { out_ << l << ":\n"; }
 
+// TI's asm statement (1.12): the string as it stands, one line - cl6x's way, so that " SWBP 0", which begins with a
+// space, is an instruction and "lab:" a label.
+void Tms6747::inlineAsm(const std::string &text) { out_ << text << "\n"; }
+
 // -g: the statement's source position as cl6x spells it (measured, 8.2.2: `.dwpsn file "t.c",line 2,column
 // 11,is_stmt,isa 0`), so TI's assembler takes the file as it stands and vm6747 and sim6747 stop on the line.
 void Tms6747::emitLoc(int file, int line, int column) {
@@ -1393,8 +1397,9 @@ void Tms6747::emitFunction(const Function &fn) {
     // **-O1 and above: the function's code, prologue to return, through cpp11's C6000 scheduler** - the NOPs that pad
     // every latency taken out and the instructions packed in parallel to the hazards that remain - which takes the
     // serial text this backend writes as it takes cpp11's (docs\Runtime_Design.md section 16, the scoping). Not a
-    // function that may touch volatile storage: the scheduler reorders memory accesses and asks no qualifier.
-    const bool schedule = optimize_ > 0 && !fn.touchesVolatile();
+    // function that may touch volatile storage: the scheduler reorders memory accesses and asks no qualifier. Nor one
+    // with an asm statement (1.12), whose line the scheduler does not read.
+    const bool schedule = optimize_ > 0 && !fn.touchesVolatile() && !fn.hasAsm();
     std::string head = out_.str();
     out_.str(std::string());
 
@@ -1436,10 +1441,19 @@ void Tms6747::emitFunction(const Function &fn) {
 }
 
 void Tms6747::run(const Program &program) {
+    // TI's asm statements at file scope (1.12), in the file's order, before the data and the code
+    for (const std::string &line : program.fileAsm) file_ += line + "\n";
     emitData(program);
     file_ += out_.str();
     out_.str(std::string());
     for (const Function &fn : program.functions) emitFunction(fn);
+    // TI's __cregister (1.11): the control registers the file reads and writes, a routine of one MVC for each. A
+    // read lands in B4 - MVC out of a control register is the B side's - and is in A4 when the branch is taken; a
+    // write is done in the branch's delay slots, and A4, the value written, is the routine's value too.
+    for (const std::string &r : program.cregisterGets)
+        file_ += "\t.text\n__cregister_get_" + r + ":\n\tMVC\t" + r + ", B4\n\tB\tB3\n\tMV\tB4, A4\n\tNOP\t4\n";
+    for (const std::string &r : program.cregisterSets)
+        file_ += "\t.text\n__cregister_set_" + r + ":\n\tMV\tA4, B4\n\tB\tB3\n\tMVC\tB4, " + r + "\n\tNOP\t4\n";
     emitTypes();
     // The personality routine the index entries name by number, which the
     // linker cannot otherwise see them need.

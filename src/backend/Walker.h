@@ -25,6 +25,7 @@ public:
     void visit(const Comma &n) override;
     void visit(const Break &n) override;
     void visit(const Continue &n) override;
+    void visit(const AsmStmt &n) override;
 
     void setLineSource(const Source *s, const std::string &dir) override {
         lines_ = s;
@@ -52,6 +53,9 @@ protected:
     void markClosingBrace(const Stmt &body);
 
     virtual void defineLabel(const std::string &l) = 0;
+    // TI's asm statement (1.12): a line of the assembly as the program wrote it. The parser takes it for the C6747
+    // alone, whose backend writes it; no other backend is handed one.
+    virtual void inlineAsm(const std::string &text) { (void)text; }
     // A lexical block's label under -g (Spelling::blockLabel).
     virtual void defineBlockLabel(const std::string &l) { defineLabel(l); }
     virtual void jump(const std::string &l) = 0;

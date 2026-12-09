@@ -88,6 +88,7 @@ private:
 
     std::size_t emittedSize() override { return static_cast<std::size_t>(out_.tellp()); }
     void defineLabel(const std::string &l) override;
+    void inlineAsm(const std::string &text) override;
     void jump(const std::string &l) override;
     void branchIfZero(const std::string &l) override;
     void branchIfNotZero(const std::string &l) override;

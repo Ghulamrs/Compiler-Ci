@@ -92,8 +92,8 @@ static std::string tiExtensionNote(const std::string &text, std::size_t pos) {
             return "'" + w + "' is TI's word for an interrupt service routine: it goes before a function at file scope "
                    "that returns void and takes nothing - interrupt void isr(void) - and nowhere else";
         if (w == "cregister")
-            return "'cregister' is a keyword of TI's C6000 compiler (a control register: TSCL, IER, CSR), which GRIDE's "
-                   "compilers do not have - read and write control registers in assembly";
+            return "'cregister' is TI's word for a control register: it goes in a declaration at file scope - extern "
+                   "cregister volatile unsigned int CSR; - and nowhere else";
         if (w == "restrict" || w == "__restrict")
             return "'" + w + "' is C99's and TI's, not C90's or C++11's - leave it out: it only promises the compiler "
                    "that two pointers do not alias";
@@ -140,6 +140,22 @@ static std::string tiExtensionNote(const std::string &text, std::size_t pos) {
 }
 
 void Source::fail(std::size_t pos, const std::string &message) const {
+    const std::string text = report(pos, "error", message);
+    std::fwrite(text.data(), 1, text.size(), stderr);
+    std::exit(1);
+}
+
+static int warningCount = 0;
+
+void Source::warn(std::size_t pos, const std::string &message) const {
+    const std::string text = report(pos, "warning", message);
+    std::fwrite(text.data(), 1, text.size(), stderr);
+    warningCount++;
+}
+
+int Source::warnings() { return warningCount; }
+
+std::string Source::report(std::size_t pos, const char *kind, const std::string &message) const {
     if (pos > text_.size()) pos = text_.size();
 
     int lineNo = 1;
@@ -153,7 +169,7 @@ void Source::fail(std::size_t pos, const std::string &message) const {
     const std::string &file = files_[static_cast<std::size_t>(at.file)];
 
     std::string text = file + ":" + std::to_string(at.line) + ":" +
-                       std::to_string(at.column) + ": error: " +
+                       std::to_string(at.column) + ": " + kind + ": " +
                        message + "\n";
 
     text += "    ";
@@ -165,7 +181,5 @@ void Source::fail(std::size_t pos, const std::string &message) const {
     text += "^\n";
     const std::string ti = tiExtensionNote(text_, pos);
     if (!ti.empty()) text += file + ":" + std::to_string(at.line) + ":" + std::to_string(at.column) + ": note: " + ti + "\n";
-
-    std::fwrite(text.data(), 1, text.size(), stderr);
-    std::exit(1);
+    return text;
 }

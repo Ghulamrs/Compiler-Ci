@@ -119,7 +119,7 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 }
 
 // **1.1 is the first version this compiler has had a number for**, numbered with the group rather than on its own - see CLAUDE.md.
-const char *cc1Version() { return "1.10"; }
+const char *cc1Version() { return "1.12"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
@@ -493,6 +493,8 @@ static const char *const kTiLinkCommands =
     "    .stack       > RAM\n"
     "    .sysmem      > RAM\n"
     "    .vm6747.eh   > RAM\n"
+    "    .c6xabi.exidx > RAM\n"
+    "    .c6xabi.extab > RAM\n"
     "}\n";
 
 static bool fileExists(const std::string &path) {
@@ -1050,6 +1052,7 @@ bool Driver::compile(const Job &job) {
                   backend_->abi().structReturnLimit,
                   backend_->abi().aggregatesByReference,
                   backend_->abi().homogeneousFloatAggregates);
+    parser.setTi(targetIsTi());
     Program program = parser.parse();
     auto t3 = Clock::now();
 

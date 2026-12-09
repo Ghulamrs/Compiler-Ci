@@ -1,5 +1,6 @@
 #include "Driver.h"
 #include "Name.h"
+#include "Source.h"
 
 #include <cstdio>
 #include <string>
@@ -30,7 +31,10 @@ int main(int argc, char **argv) {
     if (status == 0 && driver.saysDone()) {
         for (const std::string &file : driver.produced())
             if (!file.empty()) std::fprintf(stderr, "%s\n", fullName(file).c_str());
-        std::fprintf(stderr, "%s: compilation completed successfully - 0 errors\n", program::kName);
+        const int w = Source::warnings();      // 1.12: the warnings said
+        if (w == 0) std::fprintf(stderr, "%s: compilation completed successfully - 0 errors\n", program::kName);
+        else std::fprintf(stderr, "%s: compilation completed successfully - 0 errors, %d warning%s\n", program::kName, w,
+                          w == 1 ? "" : "s");
     }
     return status;
 }

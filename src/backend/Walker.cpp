@@ -214,6 +214,8 @@ void Walker::visit(const Comma &n) {
 
 void Walker::visit(const Break &n) { markLine(n); jump(jumps_.back().brk); }
 
+void Walker::visit(const AsmStmt &n) { markLine(n); inlineAsm(n.text()); }
+
 void Walker::visit(const Continue &n) {
     markLine(n);
     for (std::size_t i = jumps_.size(); i-- > 0;) {

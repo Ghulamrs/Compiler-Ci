@@ -300,6 +300,15 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
         if (consume("volatile")) { quals->isVolatile = true; continue; }
         if (consume("register")) { *storage = StorageRegister; continue; }
         if (consume("auto"))     { *storage = StorageAuto; continue; }
+        if (cregisterAllowed_ && peek().kind == TokenKind::Ident && cregisterWord(peek().text) &&
+            findTypedef(peek().text) == nullptr) {
+            const Token &next = peekAt(1);
+            static const char *const more[] = { "void", "char", "short", "int", "long", "signed", "unsigned", "float", "double",
+                                                "struct", "union", "enum", "const", "volatile", "static", "extern" };
+            bool follows = peek().text == "__cregister" || (next.kind == TokenKind::Ident && findTypedef(next.text) != nullptr);
+            for (const char *k : more) if (next.is(k)) follows = true;
+            if (follows) { cregisterSpec_ = true; at_++; continue; }
+        }
         if (interruptAllowed_ && peek().kind == TokenKind::Ident && interruptWord(peek().text) != 0 &&
             findTypedef(peek().text) == nullptr) {
             // the specifier only where more of the declaration follows it: `int interrupt;` is a variable still
@@ -673,6 +682,15 @@ void Parser::declareFunction(const std::string &name, const Type *returns,
                              const std::vector<const Type *> &params,
                              bool variadic, bool defining, std::size_t pos) {
     auto known = functionIndex_.find(name);
+    if (known != functionIndex_.end() && functions_[known->second].implicit) {
+        // declared after a call declared it implicitly (1.12): this declaration is the name's from here on. A return
+        // type other than int is said - the calls before took an int.
+        if (returns != types_.intType())
+            src_.warn(pos, "'" + name + "' was called before this declaration, which C90 took for a function returning "
+                           "'int', and this says it returns '" + returns->describe() + "'");
+        functions_[known->second] = Signature{ name, returns, params, variadic, defining, pos };
+        return;
+    }
     if (known != functionIndex_.end()) {
         Signature &f = functions_[known->second];
         if (f.params.size() != params.size())
@@ -984,9 +1002,45 @@ ExprPtr Parser::primary(Program *program) {
 
         if (peekAt(1).is("(") && !callsThroughObject) {
             at_ += 2;
-            const Signature &sig = lookupFunction(name, pos);
+            // **C90's implicit declaration** (1.12, 6.3.2.2): a name never declared, called, is `extern int name();`
+            // from here on - said, since its arguments go unchecked. Spectrum Digital's BSL calls so.
+            if (findFunction(name) == nullptr && held == nullptr && findEnum(name) == nullptr) {
+                // **The library's functions of variable arguments are called as their header declares them**, as
+                // GCC calls its built-ins. The C6000's convention puts a variadic function's last named argument
+                // and the rest on the stack, where `int printf();` puts them in A4, B4, ... - the BSL's sdram test
+                // calls printf so, and the runtime read its format from the stack and faulted at address 0. TI's
+                // cl6x 8.2.2 compiles the same call into registers.
+                static const struct { const char *name; int pointers; const char *proto; } stdVariadic[] = {
+                    { "printf", 1, "int printf(const char *, ...)" },  { "scanf", 1, "int scanf(const char *, ...)" },
+                    { "fprintf", 2, "int fprintf(FILE *, const char *, ...)" },
+                    { "fscanf", 2, "int fscanf(FILE *, const char *, ...)" },
+                    { "sprintf", 2, "int sprintf(char *, const char *, ...)" },
+                    { "sscanf", 2, "int sscanf(const char *, const char *, ...)" } };
+                int known = -1;
+                for (int k = 0; k < 6 && known < 0; ++k) if (name == stdVariadic[k].name) known = k;
+                functionIndex_[name] = functions_.size();
+                Signature implicit{ name, types_.intType(), std::vector<const Type *>(), false, false, pos };
+                implicit.implicit = true;
+                if (known >= 0) {
+                    const std::string header = "<stdio.h>";
+                    src_.warn(pos, "'" + name + "' is called with no declaration of it before - C90 declares it 'extern int " +
+                                   name + "();', which would pass its arguments where " + name + " does not look for them: "
+                                   "it is called as " + header + " declares it, " + stdVariadic[known].proto +
+                                   " - include " + header);
+                    for (int p = 0; p < stdVariadic[known].pointers; ++p)
+                        implicit.params.push_back(types_.pointerTo(p == 0 && name[0] == 'f' ? types_.voidType() : types_.charType()));
+                    implicit.variadic = true;
+                } else {
+                    src_.warn(pos, "'" + name + "' is called with no declaration of it before - C90 declares it 'extern "
+                                   "int " + name + "();', and its arguments are not checked: declare it, or include its "
+                                   "header");
+                }
+                functions_.push_back(implicit);
+            }
+            // a copy: an implicit declaration among the arguments may move functions_
+            const Signature sig = lookupFunction(name, pos);
             return finishCall(name, nullptr, sig.returns, sig.params,
-                              sig.variadic, pos);
+                              sig.variadic, pos, sig.implicit && !sig.variadic);
         }
 
         at_++;
@@ -1487,6 +1541,24 @@ void Parser::flattenScalar(const Type *type, Init &in, int base,
             out.push_back(GlobalPiece{ base, type->size(target_), off, sym });
             return;
         }
+        // **An integer constant cast to a pointer** (1.12): `(UART_REGS *)0x01C42000`, a device's registers by their
+        // address - C99's address constant (6.6/9), and the other constant expression C90 lets an implementation
+        // take (6.4), which every compiler for a device does. The casts between pointers it went through are kept.
+        const Expr *inner = value.get();
+        while (const Cast *c = dynamic_cast<const Cast *>(inner)) {
+            if (!c->value().type()->isPointer()) {
+                long long a;
+                if (c->type()->isPointer() && c->value().type()->isInteger() && fold(c->value(), &a, in.pos)) {
+                    const int width = type->size(target_);
+                    if (width < 8) a = static_cast<long long>(static_cast<unsigned long long>(a) &
+                                                              ((1ULL << (8 * width)) - 1));
+                    out.push_back(GlobalPiece{ base, width, a, std::string() });
+                    return;
+                }
+                break;
+            }
+            inner = &c->value();
+        }
     }
 
     long long v;
@@ -1563,6 +1635,49 @@ bool Parser::addressOfObject(const Expr &e, std::string *sym, long long *off) co
     return false;
 }
 
+static const char *const kControlRegisters[] = { "AMR", "CSR", "IER", "IFR", "ISR", "ICR", "ISTP", "IRP", "NRP", "TSCL", "TSCH", "ILC",
+    "RILC", "REP", "DNUM", "SSR", "GPLYA", "GPLYB", "GFPGFR", "TSR", "ITSR", "NTSR", "ECR", "EFR", "IERR", "PCE1", "FADCR", "FAUCR", "FMCR" };
+bool Parser::cregisterName(const std::string &n) {
+    for (const char *k : kControlRegisters) if (n == k) return true;
+    return false;
+}
+
+// A read of a control register: the value __cregister_get_<NAME>() returns. Where the name stands just before an
+// `=` it is only being written, and a register that cannot be read - ISR, ICR and ECR set and clear flags - is let
+// stand for assign() to turn into the write; read anywhere else, such a register is refused here.
+ExprPtr Parser::cregisterRead(const std::string &name) {
+    const bool target = peek().is("=");
+    if (!target) {
+        if (name == "ISR" || name == "ICR" || name == "ECR")
+            src_.fail(tokens_[at_ > 0 ? at_ - 1 : 0].pos, "'" + name + "' is written only - it sets or clears flags, and " +
+                      (name == "ECR" ? "EFR" : "IFR") + " is where they are read");
+        cregisterGets_.insert(name);
+    }
+    ExprPtr n(new Call("__cregister_get_" + name, nullptr, std::vector<ExprPtr>(), false));
+    n->setType(types_.get(Kind::UInt));
+    return n;
+}
+bool Parser::isCregisterRead(const Expr &e, std::string &name) {
+    const Call *c = dynamic_cast<const Call *>(&e);
+    if (c == nullptr || c->callee() != nullptr || !c->args().empty() || c->name().compare(0, 16, "__cregister_get_") != 0) return false;
+    name = c->name().substr(16);
+    return true;
+}
+// A write: __cregister_set_<NAME>(value), whose value is the value written.
+ExprPtr Parser::cregisterWrite(const std::string &name, ExprPtr value, std::size_t pos) {
+    if (name == "IFR" || name == "TSCH" || name == "PCE1" || name == "DNUM" || name == "EFR")
+        src_.fail(pos, "'" + name + "' is read only" + (name == "IFR" ? ": write ISR to set an interrupt's flag and ICR to clear one"
+                       : name == "EFR" ? ": write ECR to clear an exception's flag" : std::string()));
+    const Type *to = types_.get(Kind::UInt);
+    checkAssignable(*value, to, pos, "the control register");
+    std::vector<ExprPtr> args;
+    args.push_back(convert(std::move(value), to));
+    cregisterSets_.insert(name);
+    ExprPtr n(new Call("__cregister_set_" + name, nullptr, std::move(args), false));
+    n->setType(to);
+    return n;
+}
+
 ExprPtr Parser::objectRef(const std::string &name) {
     if (const Local *l = findLocal(name)) {
         Var *v = l->staticName.empty() ? Var::local(name, l->offset)
@@ -1573,6 +1688,7 @@ ExprPtr Parser::objectRef(const std::string &name) {
         n->setType(l->type);
         return n;
     }
+    if (cregisters_.count(name) != 0) return cregisterRead(name);
     if (const GlobalSym *g = findGlobal(name)) {
         Var *v = Var::global(name);
         v->setReadOnly(g->isConst);
@@ -1586,7 +1702,7 @@ ExprPtr Parser::objectRef(const std::string &name) {
 ExprPtr Parser::finishCall(const std::string &name, ExprPtr callee,
                            const Type *returns,
                            const std::vector<const Type *> &params,
-                           bool variadic, std::size_t pos) {
+                           bool variadic, std::size_t pos, bool unprototyped) {
     std::vector<ExprPtr> args;
     if (!consume(")")) {
         for (;;) {
@@ -1594,6 +1710,22 @@ ExprPtr Parser::finishCall(const std::string &name, ExprPtr callee,
             if (consume(")")) break;
             expect(",");
         }
+    }
+
+    // A function with no prototype - an implicit declaration (1.12): every argument default-promoted and none
+    // checked, and all of them named - passed as a prototype of their promoted types passes them, which is how the
+    // definition takes them where it agrees with the call, as C90 asks of it.
+    if (unprototyped) {
+        for (std::size_t i = 0; i < args.size(); i++) args[i] = defaultPromote(std::move(args[i]));
+        int slot = returns->isStructOrUnion() ? allocateFrameSlot(returns) : 0;
+        std::vector<int> argSlots(args.size(), 0);
+        for (std::size_t i = 0; i < args.size(); i++)
+            if (args[i]->type()->isStructOrUnion())
+                argSlots[i] = allocateFrameSlot(args[i]->type());
+        const int named = static_cast<int>(args.size());
+        ExprPtr n(new Call(name, std::move(callee), std::move(args), false, slot, named, std::move(argSlots)));
+        n->setType(returns);
+        return n;
     }
 
     if (variadic ? args.size() < params.size() : args.size() != params.size())
@@ -1754,6 +1886,11 @@ ExprPtr Parser::unary() {
         if (dynamic_cast<const Conditional *>(v.get()) != nullptr)
             src_.fail(pos, "'?:' is not an lvalue, and its address cannot be "
                            "taken - assign it to something first");
+        {
+            std::string creg;
+            if (isCregisterRead(*v, creg))
+                src_.fail(pos, "'" + creg + "' is a control register: it is in the CPU, not in memory, and has no address");
+        }
         if (dynamic_cast<const Call *>(v.get()) != nullptr)
             src_.fail(pos, "a call is not an lvalue, and its address cannot be "
                            "taken - assign it to something first");
@@ -2012,6 +2149,11 @@ ExprPtr Parser::shiftOf(BinOp op, ExprPtr lhs, ExprPtr rhs) {
 }
 
 void Parser::requireAssignable(const Expr &e, std::size_t pos, const char *what) {
+    {
+        std::string creg;
+        if (isCregisterRead(e, creg))
+            src_.fail(pos, "'" + creg + "' is a control register: write it with = or with an operator and =, as in " + creg + " |= 1 - ++ and -- are not for it");
+    }
     if (!isLvalue(e))
         src_.fail(pos, std::string(what) + " is not something that can be assigned to");
     if (e.type()->isArray())
@@ -2150,6 +2292,22 @@ ExprPtr Parser::assign() {
         { "|=", BinOp::BitOr }, { "^=", BinOp::BitXor },
         { "<<=", BinOp::Shl }, { ">>=", BinOp::Shr },
     };
+    // a control register on the left: CSR |= 1 is the read, the operation and the write; IER = 0x12 the write alone
+    std::string creg;
+    if (isCregisterRead(*n, creg)) {
+        for (const auto &c : kCompound) {
+            if (!peek().is(c.tok)) continue;
+            std::size_t pos = peek().pos; at_++;
+            ExprPtr value = decay(assign());
+            ExprPtr combined = (c.op == BinOp::Shl || c.op == BinOp::Shr) ? shiftOf(c.op, std::move(n), std::move(value))
+                                                                          : arithmetic(c.op, std::move(n), std::move(value), pos);
+            return cregisterWrite(creg, std::move(combined), pos);
+        }
+        if (peek().is("=")) {
+            std::size_t pos = peek().pos; at_++;
+            return cregisterWrite(creg, decay(assign()), pos);
+        }
+    }
     for (const auto &c : kCompound) {
         if (peek().is(c.tok)) {
             std::size_t pos = peek().pos; at_++;
@@ -2193,10 +2351,31 @@ StmtPtr Parser::declaration() {
 StmtPtr Parser::declarationBody() {
     StorageClass sc;
     Qualifiers quals;
+    const std::size_t specPos = peek().pos;
+    cregisterSpec_ = false;
+    cregisterAllowed_ = true;
     const Type *base = specifiers(&sc, &quals);
+    cregisterAllowed_ = false;
     const int baseEnum = lastEnum_;
 
     if (peek().is(";")) { at_++; return StmtPtr(new Block({})); }
+    if (cregisterSpec_) {
+        // `extern __cregister volatile unsigned int CSR;` inside a function: cl6x takes it there too, and the name
+        // is the register for the rest of the file, as it is to cl6x
+        if (std::strcmp(target_.name(), "tms6747") != 0)
+            src_.fail(specPos, "'__cregister' names a control register of the TMS320C6000, and this code is for another machine");
+        if (sc != StorageExtern)
+            src_.fail(specPos, "a control register is declared 'extern __cregister volatile unsigned int NAME;' and no other way");
+        do {
+            Declared d = declarator(base);
+            if (!cregisterName(d.name)) src_.fail(d.pos, "'" + d.name + "' is no control register of the C6747");
+            if (!(d.type->isPointer() || (d.type->isInteger() && d.type->size(target_) == 4)))
+                src_.fail(d.pos, "a control register is 32 bits: declare '" + d.name + "' unsigned int");
+            cregisters_.insert(d.name);
+        } while (consume(","));
+        expect(";");
+        return StmtPtr(new Block({}));
+    }
 
     if (sc == StorageTypedef) {
         do {
@@ -2563,7 +2742,41 @@ StmtPtr Parser::statement() {
     return s;
 }
 
+// **TI's asm statement** (1.12): `asm("text");` - and `__asm`, `__asm__` - whose string, adjacent strings joined, is a
+// line of the assembly where it stands, as cl6x writes it. Only `asm` followed by `(` and a string is one, and not
+// where the program has a function or an object of that name of its own: `asm` is no keyword of C90's.
+bool Parser::asmHere() const {
+    const Token &t = peek();
+    if (t.kind != TokenKind::Ident || (t.text != "asm" && t.text != "__asm" && t.text != "__asm__")) return false;
+    if (!peekAt(1).is("(") || peekAt(2).kind != TokenKind::Str) return false;
+    return t.text != "asm" || (findFunction(t.text) == nullptr && findLocal(t.text) == nullptr &&
+                               findGlobal(t.text) == nullptr);
+}
+
+std::string Parser::asmStatement() {
+    const std::size_t pos = peek().pos;
+    const std::string word = peek().text;
+    if (!ti_)
+        src_.fail(pos, "'" + word + "(\"...\")' is the asm statement of TI's C6000 compiler, and GRIDE's compilers "
+                       "take it for the C6747 (-arch tms6747) alone - write this in an assembly file of the project");
+    at_ += 2;
+    std::string text;
+    while (peek().kind == TokenKind::Str) {
+        if (peek().wide) src_.fail(peek().pos, "the text of an asm statement is a narrow string, not a wide one");
+        text += peek().text;
+        at_++;
+    }
+    expect(")");
+    expect(";");
+    if (text.find('\0') != std::string::npos) src_.fail(pos, "the text of an asm statement holds a character 0");
+    return text;
+}
+
 StmtPtr Parser::statementBody() {
+    if (asmHere()) {
+        bodyHasAsm_ = true;
+        return StmtPtr(new AsmStmt(asmStatement()));
+    }
     if (consume("return")) {
         std::size_t pos = peek().pos;
         if (consume(";")) {
@@ -2766,13 +2979,21 @@ void Parser::topLevel(Program &program) {
     // rather than beside scopeStarts_.clear() below, because the typedef branch returns before
     // reaching it - and a mark left by the previous function would then let a file-scope duplicate through silently.
     typedefStarts_.clear();
+    if (asmHere()) {                        // TI's asm statement at file scope (1.12)
+        program.fileAsm.push_back(asmStatement());
+        return;
+    }
     StorageClass sc;
     Qualifiers quals;
     std::size_t scPos = peek().pos;
     interruptSpec_ = 0;
     interruptAllowed_ = true;
+    cregisterSpec_ = false;
+    cregisterAllowed_ = true;
     const Type *base = specifiers(&sc, &quals);
     interruptAllowed_ = false;
+    cregisterAllowed_ = false;
+    const bool creg = cregisterSpec_;
     const int baseEnum = lastEnum_;
     // `void interrupt isr(void)`: TI takes the word between the type and the name as well
     if (peek().kind == TokenKind::Ident && interruptWord(peek().text) != 0 && peekAt(1).kind == TokenKind::Ident) {
@@ -2807,6 +3028,29 @@ void Parser::topLevel(Program &program) {
     freshFileScope();
     Declared d = declarator(base);
 
+    if (creg) {
+        // extern __cregister volatile unsigned int CSR, IER; - each name a control register, and no object made
+        if (std::strcmp(target_.name(), "tms6747") != 0)
+            src_.fail(scPos, "'__cregister' names a control register of the TMS320C6000, and this code is for another machine");
+        if (sc == StorageTypedef || sc == StorageStatic || isr != 0)
+            src_.fail(scPos, "a control register is declared 'extern __cregister volatile unsigned int NAME;' and no other way");
+        for (;;) {
+            if (d.type->isFunction() || d.paramsAt != 0 || peek().is("("))
+                src_.fail(d.pos, "'__cregister' is for a control register, and '" + d.name + "' is a function");
+            if (!cregisterName(d.name))
+                src_.fail(d.pos, "'" + d.name + "' is no control register of the C6747 - they are AMR, CSR, IER, IFR, ISR, ICR, ISTP, IRP, "
+                                 "NRP, TSCL, TSCH, ILC, RILC, REP, DNUM, SSR, GPLYA, GPLYB, GFPGFR, TSR, ITSR, NTSR, ECR, EFR, IERR, PCE1, "
+                                 "FADCR, FAUCR and FMCR");
+            if (!(d.type->isPointer() || (d.type->isInteger() && d.type->size(target_) == 4)))
+                src_.fail(d.pos, "a control register is 32 bits: declare '" + d.name + "' unsigned int");
+            if (peek().is("=")) src_.fail(peek().pos, "a control register is not given a value where it is declared - assign to it in a function");
+            cregisters_.insert(d.name);
+            if (!consume(",")) break;
+            d = declarator(base);
+        }
+        expect(";");
+        return;
+    }
     if (isr != 0 && ((d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) || (!peek().is("(") && d.paramsAt == 0)))
         src_.fail(d.pos, kIsrOnly);
     if (d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) {
@@ -2942,6 +3186,7 @@ void Parser::topLevel(Program &program) {
 
     atFunctionBody_ = true;
     bodyCallsAlloca_ = false;
+    bodyHasAsm_ = false;
     const std::size_t bodyFrom = at_;
     StmtPtr body = block();
     const bool touches = touchesVolatile(bodyFrom, at_);
@@ -2957,6 +3202,7 @@ void Parser::topLevel(Program &program) {
     program.functions.back().setBlocks(std::move(blocks_));
     program.functions.back().setTouchesVolatile(touches);
     program.functions.back().setCallsAlloca(bodyCallsAlloca_);
+    program.functions.back().setHasAsm(bodyHasAsm_);
     {
         // declared so here, on a prototype before, or by #pragma INTERRUPT
         std::map<std::string, int>::const_iterator k = interruptFns_.find(d.name);
@@ -3012,5 +3258,7 @@ Program Parser::parse() {
     if (program.functions.empty())
         src_.fail(0, "the file defines no functions");
     program.enums = enumTypes_;
+    program.cregisterGets = cregisterGets_;
+    program.cregisterSets = cregisterSets_;
     return program;
 }

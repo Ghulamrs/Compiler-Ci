@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,7 @@ class Conditional;
 class Comma;
 class Break;
 class Continue;
+class AsmStmt;
 
 class Visitor {
 public:
@@ -66,6 +68,7 @@ public:
     virtual void visit(const Comma &) = 0;
     virtual void visit(const Break &) = 0;
     virtual void visit(const Continue &) = 0;
+    virtual void visit(const AsmStmt &) = 0;
 };
 
 class Node {
@@ -460,6 +463,17 @@ public:
     void accept(Visitor &v) const override { v.visit(*this); }
 };
 
+// **TI's asm statement** (1.12): `asm(" SWBP 0");` - the string's text is a line of the assembly, written where the
+// statement stands. TI's C6000 compiler's extension, and the C6747's alone here (Parser::asmStatement).
+class AsmStmt final : public Stmt {
+public:
+    explicit AsmStmt(std::string text) : text_(std::move(text)) {}
+    const std::string &text() const { return text_; }
+    void accept(Visitor &v) const override { v.visit(*this); }
+private:
+    std::string text_;
+};
+
 struct Param {
     const Type *type;
     int offset;
@@ -516,6 +530,10 @@ public:
     // table, every register a C function may change saved, the return through IRP - 2 the NMI's, through NRP.
     int interrupt() const { return interrupt_; }
     void setInterrupt(int kind) { interrupt_ = kind; }
+    // Whether the body holds an asm statement (1.12): the C6000 scheduler, which reads the instructions it
+    // reorders, leaves such a function as -O0 wrote it, as it does one that touches volatile storage.
+    bool hasAsm() const { return asm_; }
+    void setHasAsm(bool a) { asm_ = a; }
 private:
     std::string name_;
     const Type *returns_;
@@ -532,6 +550,7 @@ private:
     bool volatile_ = false;
     bool alloca_ = false;
     int interrupt_ = 0;
+    bool asm_ = false;
 };
 
 struct GlobalPiece {
@@ -568,6 +587,11 @@ struct EnumType {
 };
 
 struct Program {
+    // TI's __cregister (1.11): the control registers the file reads and the ones it writes. The C6747 backend writes
+    // a routine of one MVC for each - __cregister_get_<NAME>, __cregister_set_<NAME> - which the parser calls.
+    std::set<std::string> cregisterGets, cregisterSets;
+    // TI's asm statements at file scope (1.12), in the file's order: lines of the assembly, written before the code.
+    std::vector<std::string> fileAsm;
     std::vector<Function> functions;
     std::vector<Global> globals;
     std::vector<StringLit> strings;

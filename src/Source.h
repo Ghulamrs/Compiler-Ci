@@ -29,8 +29,13 @@ public:
     static Source fromFile(const std::string &path);
 
     [[noreturn]] void fail(std::size_t pos, const std::string &message) const;
+    // A warning (1.12): said as an error is, `file:line:col: warning: ...` with the line and a caret, and the
+    // compilation goes on. warnings() counts them for the closing line.
+    void warn(std::size_t pos, const std::string &message) const;
+    static int warnings();
 
 private:
+    std::string report(std::size_t pos, const char *kind, const std::string &message) const;
     std::string name_;
     std::string text_;
     std::vector<std::string> files_;

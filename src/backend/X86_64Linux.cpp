@@ -712,6 +712,7 @@ public:
     void visit(const Label &) override {}
     void visit(const Break &) override {}
     void visit(const Continue &) override {}
+    void visit(const AsmStmt &) override {}
 
 private:
     bool found_ = false;

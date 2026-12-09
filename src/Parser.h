@@ -24,6 +24,8 @@ public:
           homogeneousFloatAggregates_(homogeneousFloatAggregates) {}
 
     Program parse();
+    // Whether the file is compiled for the C6747 (-arch tms6747): TI's asm statement is taken for it alone (1.12).
+    void setTi(bool ti) { ti_ = ti; }
 
 private:
     struct Local {
@@ -50,6 +52,9 @@ private:
         bool variadic;
         bool defined;
         std::size_t pos;
+        // C90's implicit declaration (1.12, ISO 9899:1990 6.3.2.2): a call of a name never declared declares it
+        // `extern int name();` - no prototype, so any arguments, each default-promoted and none checked
+        bool implicit = false;
     };
 
     struct Declared {
@@ -116,6 +121,12 @@ private:
     }
     bool variadicBody_ = false;
     bool bodyCallsAlloca_ = false;   // the function body being parsed calls `_alloca` (Function::callsAlloca)
+    bool bodyHasAsm_ = false;        // ... holds an asm statement (Function::hasAsm)
+    bool ti_ = false;                // compiled for the C6747 (setTi)
+    // **TI's asm statement** (1.12): `asm("text");`, `__asm(...)`, `__asm__(...)`, in a function or at file scope.
+    // `asm` is no keyword of C90's, so a program's own function or object of that name is called or used as it is.
+    bool asmHere() const;
+    std::string asmStatement();
 
     std::size_t at_ = 0;
 
@@ -176,6 +187,21 @@ private:
     static int interruptWord(const std::string &w) {
         return w == "interrupt" || w == "__interrupt" ? 1 : w == "__nmi_interrupt" ? 2 : 0;
     }
+    // **TI's `__cregister`** (1.11; SPRUI04 7.5.3, read on TI's site at the user's word): `extern __cregister volatile
+    // unsigned int CSR;` at file scope makes CSR the control register of that name. It is no object - it has no
+    // address - so a read of it is a call of __cregister_get_CSR() and a write a call of __cregister_set_CSR(value),
+    // two routines of one MVC each that the C6747 backend writes into the file. A call, so that the scheduler, which
+    // reorders what it can, keeps a write of CSR or IER where the program put it. `cregister` without the underscores
+    // is the word too where a type follows it, and a name everywhere else, as `interrupt` is.
+    static bool cregisterWord(const std::string &w) { return w == "cregister" || w == "__cregister"; }
+    static bool cregisterName(const std::string &n);          // one of the C6740's control registers
+    bool cregisterAllowed_ = false;
+    bool cregisterSpec_ = false;
+    std::set<std::string> cregisters_;                        // the registers the file declared
+    std::set<std::string> cregisterGets_, cregisterSets_;     // those it read, those it wrote
+    ExprPtr cregisterRead(const std::string &name);
+    ExprPtr cregisterWrite(const std::string &name, ExprPtr value, std::size_t pos);
+    static bool isCregisterRead(const Expr &e, std::string &name);
     bool interruptAllowed_ = false;
     int interruptSpec_ = 0;
     std::map<std::string, int> interruptFns_;
@@ -238,7 +264,7 @@ private:
 
     ExprPtr finishCall(const std::string &name, ExprPtr callee, const Type *returns,
                        const std::vector<const Type *> &params, bool variadic,
-                       std::size_t pos);
+                       std::size_t pos, bool unprototyped = false);
 
     ExprPtr objectRef(const std::string &name);
 
