@@ -678,10 +678,47 @@ ExprPtr Parser::defaultPromote(ExprPtr e) {
     return e;
 }
 
+// **The library's functions of variable arguments** (1.12, 1.13): called as their header declares them where a
+// declaration gives no parameters - an implicit one, or `int printf();` - since the C6000's convention passes a
+// variadic function's arguments where an unprototyped call does not put them.
+static const struct { const char *name; int pointers; const char *proto; } stdVariadic[] = {
+    { "printf", 1, "int printf(const char *, ...)" },  { "scanf", 1, "int scanf(const char *, ...)" },
+    { "fprintf", 2, "int fprintf(FILE *, const char *, ...)" },
+    { "fscanf", 2, "int fscanf(FILE *, const char *, ...)" },
+    { "sprintf", 2, "int sprintf(char *, const char *, ...)" },
+    { "sscanf", 2, "int sscanf(const char *, const char *, ...)" } };
+static int stdVariadicIndex(const std::string &name) {
+    for (int k = 0; k < 6; ++k) if (name == stdVariadic[k].name) return k;
+    return -1;
+}
+
 void Parser::declareFunction(const std::string &name, const Type *returns,
                              const std::vector<const Type *> &params,
-                             bool variadic, bool defining, std::size_t pos) {
+                             bool variadic, bool defining, std::size_t pos, bool prototype) {
     auto known = functionIndex_.find(name);
+    // **No parameter information** (1.13, 6.5.4.3, 6.1.2.6): `int f();` beside a prototype says nothing of the
+    // parameters, so only the return type is compared and the prototype stays the name's; and a prototype - or a
+    // definition - after `int f();` is the name's from there on. 1.12 read `()` as `(void)` and refused
+    // `int f(); int f(int x) { ... }` - "declared with 0 parameter(s), and this says 1".
+    if (known != functionIndex_.end() && !functions_[known->second].implicit) {
+        Signature &f = functions_[known->second];
+        if (!prototype && !defining) {
+            if (f.returns != returns)
+                src_.fail(pos, "'" + name + "' was declared to return '" + f.returns->describe() + "' and this says '" +
+                               returns->describe() + "'");
+            return;
+        }
+        if (f.unprototyped && !f.defined) {
+            if (f.returns != returns)
+                src_.fail(pos, "'" + name + "' was declared to return '" + f.returns->describe() + "' and this says '" +
+                               returns->describe() + "'");
+            f.params = params;
+            f.variadic = variadic;
+            f.defined = defining;
+            f.unprototyped = !prototype;
+            return;
+        }
+    }
     if (known != functionIndex_.end() && functions_[known->second].implicit) {
         // declared after a call declared it implicitly (1.12): this declaration is the name's from here on. A return
         // type other than int is said - the calls before took an int.
@@ -689,6 +726,7 @@ void Parser::declareFunction(const std::string &name, const Type *returns,
             src_.warn(pos, "'" + name + "' was called before this declaration, which C90 took for a function returning "
                            "'int', and this says it returns '" + returns->describe() + "'");
         functions_[known->second] = Signature{ name, returns, params, variadic, defining, pos };
+        functions_[known->second].unprototyped = !prototype;
         return;
     }
     if (known != functionIndex_.end()) {
@@ -714,6 +752,19 @@ void Parser::declareFunction(const std::string &name, const Type *returns,
     }
     functionIndex_[name] = functions_.size();
     functions_.push_back(Signature{ name, returns, params, variadic, defining, pos });
+    functions_.back().unprototyped = !prototype;
+    const int library = !prototype && !defining ? stdVariadicIndex(name) : -1;
+    if (library >= 0) {
+        Signature &s = functions_.back();
+        src_.warn(pos, "'" + name + "' is declared with no parameters, which would pass its arguments where " + name +
+                       " does not look for them: it is called as <stdio.h> declares it, " + stdVariadic[library].proto +
+                       " - include <stdio.h>");
+        s.params.clear();
+        for (int p = 0; p < stdVariadic[library].pointers; ++p)
+            s.params.push_back(types_.pointerTo(p == 0 && name[0] == 'f' ? types_.voidType() : types_.charType()));
+        s.variadic = true;
+        s.unprototyped = false;
+    }
 }
 
 const Parser::Signature *Parser::findFunction(const std::string &name) const {
@@ -731,13 +782,66 @@ void Parser::blockFunctionDeclaration(const Declared &d) {
     std::vector<const Type *> params;
     bool variadic = false;
     parameterTypes(params, variadic);
-    declareFunction(d.name, d.type, params, variadic, false, d.pos);
+    declareFunction(d.name, d.type, params, variadic, false, d.pos, !listWasEmpty_);
+}
+
+// The declarations of an old-style definition's parameters, up to its body, and the parameters made of them in the
+// list's order (1.13, 6.7.1): a name not declared is an int; an array is a pointer, a function a pointer to it; and
+// each is what it arrives as, its type default-promoted (6.3.2.2: no prototype, so the caller promotes) - a char
+// or short an int, a float a double, which is said where it differs from the declaration.
+void Parser::oldStyleParameters(const std::vector<std::pair<std::string, std::size_t> > &names,
+                                std::vector<const Type *> &params, std::vector<Param> &slots) {
+    struct Said { const Type *type; bool isConst; bool isRegister; std::size_t pos; };
+    std::map<std::string, Said> said;
+    while (!peek().is("{")) {
+        if (!atDeclarationStart())
+            src_.fail(peek().pos, "expected the declaration of a parameter, or the function's body");
+        const std::size_t pscPos = peek().pos;
+        StorageClass psc;
+        Qualifiers pquals;
+        const Type *pt = specifiers(&psc, &pquals);
+        if (psc != StorageNone && psc != StorageRegister)
+            src_.fail(pscPos, "'register' is the only storage class a parameter may have");
+        for (;;) {
+            Declared pd = declarator(pt, false);
+            bool listed = false;
+            for (std::size_t i = 0; i < names.size(); i++) if (names[i].first == pd.name) listed = true;
+            if (!listed) src_.fail(pd.pos, "'" + pd.name + "' is not in this function's list of parameters");
+            if (said.count(pd.name)) src_.fail(pd.pos, "'" + pd.name + "' is declared twice");
+            said[pd.name] = Said{ pd.type, pd.objectIsConst(pquals.isConst), psc == StorageRegister, pd.pos };
+            if (consume(";")) break;
+            expect(",");
+        }
+    }
+    for (std::size_t i = 0; i < names.size(); i++) {
+        for (std::size_t j = 0; j < i; j++)
+            if (names[j].first == names[i].first) src_.fail(names[i].second, "'" + names[i].first + "' is listed twice");
+        std::map<std::string, Said>::const_iterator s = said.find(names[i].first);
+        const Type *declared = s != said.end() ? s->second.type : types_.intType();
+        if (declared->isArray()) declared = types_.pointerTo(declared->pointee());
+        else if (declared->isFunction()) declared = types_.pointerTo(declared);
+        if (declared->isVoid()) src_.fail(names[i].second, "'" + names[i].first + "' cannot have type void");
+        const Type *arrives = declared->kind() == Kind::Float ? types_.doubleType()
+                            : declared->isInteger() ? promote(declared) : declared;
+        if (arrives != declared)
+            src_.warn(s->second.pos, "'" + names[i].first + "' is declared '" + declared->describe() + "' in an old-style "
+                                     "definition, and arrives as '" + arrives->describe() + "', promoted by its caller: it "
+                                     "is taken as '" + arrives->describe() + "' here - a prototype keeps '" +
+                                     declared->describe() + "'");
+        inParams_ = true;
+        const int off = declare(names[i].first, arrives, names[i].second);
+        inParams_ = false;
+        if (s != said.end()) { locals_.back().isConst = s->second.isConst; locals_.back().isRegister = s->second.isRegister; }
+        params.push_back(arrives);
+        slots.push_back(Param{ arrives, off });
+    }
 }
 
 void Parser::parameterTypes(std::vector<const Type *> &params, bool &variadic) {
     expect("(");
     variadic = false;
-    if (consume(")")) return;
+    listWasEmpty_ = false;
+    if (consume(")")) { listWasEmpty_ = true; return; }
     if (peek().is("void") && peekAt(1).is(")")) { at_ += 2; return; }
 
     for (;;) {
@@ -1010,14 +1114,7 @@ ExprPtr Parser::primary(Program *program) {
                 // and the rest on the stack, where `int printf();` puts them in A4, B4, ... - the BSL's sdram test
                 // calls printf so, and the runtime read its format from the stack and faulted at address 0. TI's
                 // cl6x 8.2.2 compiles the same call into registers.
-                static const struct { const char *name; int pointers; const char *proto; } stdVariadic[] = {
-                    { "printf", 1, "int printf(const char *, ...)" },  { "scanf", 1, "int scanf(const char *, ...)" },
-                    { "fprintf", 2, "int fprintf(FILE *, const char *, ...)" },
-                    { "fscanf", 2, "int fscanf(FILE *, const char *, ...)" },
-                    { "sprintf", 2, "int sprintf(char *, const char *, ...)" },
-                    { "sscanf", 2, "int sscanf(const char *, const char *, ...)" } };
-                int known = -1;
-                for (int k = 0; k < 6 && known < 0; ++k) if (name == stdVariadic[k].name) known = k;
+                const int known = stdVariadicIndex(name);
                 functionIndex_[name] = functions_.size();
                 Signature implicit{ name, types_.intType(), std::vector<const Type *>(), false, false, pos };
                 implicit.implicit = true;
@@ -1040,7 +1137,7 @@ ExprPtr Parser::primary(Program *program) {
             // a copy: an implicit declaration among the arguments may move functions_
             const Signature sig = lookupFunction(name, pos);
             return finishCall(name, nullptr, sig.returns, sig.params,
-                              sig.variadic, pos, sig.implicit && !sig.variadic);
+                              sig.variadic, pos, (sig.implicit || sig.unprototyped) && !sig.variadic);
         }
 
         at_++;
@@ -2456,6 +2553,16 @@ StmtPtr Parser::declarationBody() {
         }
 
         bool hasInit = peek().is("=");
+        // **The name is in scope in its own initialiser** (1.13, 6.1.2.1: a declarator's scope begins just after it):
+        // `int *p = malloc(4 * sizeof *p);` - 1.12 declared p after its initialiser and said "'p' was not declared".
+        // An array whose length its initialiser gives is declared after it, when its type is known.
+        const bool sized = !(d.type->isArray() && d.type->length() < 0);
+        if (sized) {
+            declare(d.name, d.type, d.pos);
+            fnVars_.back().enumType = enumOf(d.type, base, baseEnum);
+            locals_.back().isConst = d.objectIsConst(quals.isConst);
+            locals_.back().isRegister = (sc == StorageRegister);
+        }
         Init in;
         if (hasInit) {
             at_++;
@@ -2468,10 +2575,12 @@ StmtPtr Parser::declarationBody() {
                              "to take one from");
         }
 
-        declare(d.name, d.type, d.pos);
-        fnVars_.back().enumType = enumOf(d.type, base, baseEnum);
-        locals_.back().isConst = d.objectIsConst(quals.isConst);
-        locals_.back().isRegister = (sc == StorageRegister);
+        if (!sized) {
+            declare(d.name, d.type, d.pos);
+            fnVars_.back().enumType = enumOf(d.type, base, baseEnum);
+            locals_.back().isConst = d.objectIsConst(quals.isConst);
+            locals_.back().isRegister = (sc == StorageRegister);
+        }
 
         if (hasInit) {
             std::vector<InitStep> path;
@@ -2892,7 +3001,7 @@ bool Parser::listedFunction(const Declared &d) {
     bool variadic = false;
     parameterTypes(params, variadic);
     if (resumeAt != 0) at_ = resumeAt;
-    declareFunction(d.name, d.type, params, variadic, false, d.pos);
+    declareFunction(d.name, d.type, params, variadic, false, d.pos, !listWasEmpty_);
     return true;
 }
 
@@ -3086,8 +3195,21 @@ void Parser::topLevel(Program &program) {
     bool variadic = false;
     std::size_t unnamedParam = 0;
     bool sawUnnamed = false;
+    bool emptyList = false;
+    // **An old-style definition** (1.13, 6.7.1): `int add(a, b) int a; int b; { ... }` - a list of names, their
+    // types declared after it (int where not), as TI's and the board makers' older sources are written.
+    std::vector<std::pair<std::string, std::size_t> > oldNames;
 
-    if (!consume(")")) {
+    if (consume(")")) {
+        emptyList = true;
+    } else if (peek().kind == TokenKind::Ident && !atTypeName() && (peekAt(1).is(",") || peekAt(1).is(")"))) {
+        for (;;) {
+            oldNames.push_back(std::make_pair(peek().text, peek().pos));
+            at_++;
+            if (consume(")")) break;
+            expect(",");
+        }
+    } else {
         if (peek().is("void") && peekAt(1).is(")")) {
             at_ += 2;
         } else {
@@ -3127,6 +3249,12 @@ void Parser::topLevel(Program &program) {
         }
     }
     if (resumeAt != 0) at_ = resumeAt;
+    if (!oldNames.empty()) {
+        if (peek().is(";") || peek().is(","))
+            src_.fail(oldNames[0].second, "a list of parameter names is a definition's - a declaration gives their "
+                                          "types, or leaves the list empty: '" + d.name + "()'");
+        oldStyleParameters(oldNames, params, paramSlots);
+    }
 
     if (peek().is("(") || peek().is("[")) {
         bool fn = peek().is("(");
@@ -3148,14 +3276,14 @@ void Parser::topLevel(Program &program) {
         interruptFns_[d.name] = isr;
     }
     if (consume(";")) {
-        declareFunction(d.name, d.type, params, variadic, false, d.pos);
+        declareFunction(d.name, d.type, params, variadic, false, d.pos, !emptyList);
         return;
     }
     // **A prototype a declaration list goes on from**: `double cbrt(double), hypot(double, double);`.
     // C90 6.5 lets one declaration carry any number of declarators, functions among them; only a
     // definition stands alone. The names this one gave its parameters leave with its scope.
     if (consume(",")) {
-        declareFunction(d.name, d.type, params, variadic, false, d.pos);
+        declareFunction(d.name, d.type, params, variadic, false, d.pos, !emptyList);
         freshFileScope();
         fileScopeList(program, declarator(base), base, sc, quals, baseEnum);
         return;
@@ -3164,7 +3292,7 @@ void Parser::topLevel(Program &program) {
         src_.fail(unnamedParam, "a parameter of a definition needs a name - "
                                 "a prototype may leave it out, a body cannot");
 
-    declareFunction(d.name, d.type, params, variadic, true, d.pos);
+    declareFunction(d.name, d.type, params, variadic, true, d.pos, oldNames.empty());
     returnType_ = d.type;
     functionName_ = d.name;
     staticSymbols_.clear();

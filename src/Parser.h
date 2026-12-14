@@ -55,6 +55,10 @@ private:
         // C90's implicit declaration (1.12, ISO 9899:1990 6.3.2.2): a call of a name never declared declares it
         // `extern int name();` - no prototype, so any arguments, each default-promoted and none checked
         bool implicit = false;
+        // A declaration that gives no parameter information (1.13, 6.5.4.3): `int f();`, or an old-style definition,
+        // `int f(a, b) int a; double b; { ... }` - no prototype either, so calls are as an implicit declaration's:
+        // each argument default-promoted and none checked. A later prototype is the name's from there on.
+        bool unprototyped = false;
     };
 
     struct Declared {
@@ -254,12 +258,15 @@ private:
     const Type *composite(const Type *a, const Type *b);
     void declareFunction(const std::string &name, const Type *returns,
                          const std::vector<const Type *> &params,
-                         bool variadic, bool defining, std::size_t pos);
+                         bool variadic, bool defining, std::size_t pos, bool prototype = true);
     ExprPtr defaultPromote(ExprPtr e);
+    void oldStyleParameters(const std::vector<std::pair<std::string, std::size_t> > &names,
+                            std::vector<const Type *> &params, std::vector<Param> &slots);
     const Signature &lookupFunction(const std::string &name, std::size_t pos) const;
     const Signature *findFunction(const std::string &name) const;
 
     void parameterTypes(std::vector<const Type *> &params, bool &variadic);
+    bool listWasEmpty_ = false;    // the last parameterTypes read `()`: no parameter information (1.13)
     void blockFunctionDeclaration(const Declared &d);
 
     ExprPtr finishCall(const std::string &name, ExprPtr callee, const Type *returns,

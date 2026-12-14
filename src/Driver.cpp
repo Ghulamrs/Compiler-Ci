@@ -119,7 +119,7 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 }
 
 // **1.1 is the first version this compiler has had a number for**, numbered with the group rather than on its own - see CLAUDE.md.
-const char *cc1Version() { return "1.12"; }
+const char *cc1Version() { return "1.13"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
@@ -918,16 +918,22 @@ bool Driver::parseArguments(int argc, char **argv) {
     // **A C++ suffix is turned away by name, not by a parse error.** cc1 reads C; handed a .cpp
     // it used to lex `virtual`, `class` or `::` as ordinary C and stop with something like
     // "expected a type", which reads as a fault in the file rather than the file being the wrong language.
+    // **The suffix in any case** (1.13, the user's 2026-12-10 "any such small/CAPS alternation ... taken care of"):
+    // a Windows name is the same file in either case, so LIB.C is C and MAIN.CPP is C++, as cl and GRIDE's planner
+    // read them - where 1.12 turned .C away as C++ (gcc's convention on a file system that tells the two apart) and
+    // let .CPP through to be read as C.
     for (std::size_t k = 0; k < inputs.size(); ++k) {
         std::size_t dot = inputs[k].rfind('.');
         if (dot == std::string::npos) continue;
-        std::string suffix = inputs[k].substr(dot);
-        if (suffix == ".cpp" || suffix == ".cc" || suffix == ".cxx" ||
-            suffix == ".C" || suffix == ".hpp" || suffix == ".hh" || suffix == ".hxx") {
+        const std::string written = inputs[k].substr(dot);
+        std::string suffix = written;
+        for (char &c : suffix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (suffix == ".cpp" || suffix == ".cc" || suffix == ".cxx" || suffix == ".c++" ||
+            suffix == ".hpp" || suffix == ".hh" || suffix == ".hxx") {
             std::fprintf(stderr,
                 "%s: %s looks like C++ (%s), and %s compiles C, not C++ - "
                 "compile it with cpp11\n",
-                argv[0], inputs[k].c_str(), suffix.c_str(), program::kName);
+                argv[0], inputs[k].c_str(), written.c_str(), program::kName);
             return false;
         }
     }
