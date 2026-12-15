@@ -17,6 +17,9 @@ public:
 
     Source run();
 
+    // the compiler's own header folders: a macro of theirs defined again is said as the library's (1.14)
+    Preprocessor &systemDirectories(const std::vector<std::string> &dirs) { systemDirs_ = dirs; return *this; }
+
 private:
     struct Macro {
         std::string body;
@@ -35,6 +38,9 @@ private:
 
     std::string path_;
     std::vector<std::string> searchPath_;
+    std::vector<std::string> systemDirs_;
+    bool inSystemDirectory(int file) const;
+    void defineMacro(const std::string &name, Macro m, int fileIndex, int lineNo, const std::string &line, std::size_t column);
     std::vector<std::pair<std::string, std::string> > predefined_;
     std::unordered_map<std::string, Macro> macros_;
 

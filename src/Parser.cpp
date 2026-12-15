@@ -72,7 +72,7 @@ bool Parser::atTypeName() const {
 bool Parser::atDeclarationStart() const {
 
     return atTypeName() || peek().is("static") || peek().is("extern")
-        || peek().is("register") || peek().is("auto") || peek().is("typedef");
+        || peek().is("register") || peek().is("auto") || peek().is("typedef") || peek().is("inline");
 }
 
 const Type *Parser::structOrUnionSpecifier(Kind kind) {
@@ -300,11 +300,14 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
         if (consume("volatile")) { quals->isVolatile = true; continue; }
         if (consume("register")) { *storage = StorageRegister; continue; }
         if (consume("auto"))     { *storage = StorageAuto; continue; }
+        // **inline** (1.15): a request, as C99 has it and cl6x takes it in C - the function is compiled as any other, and a
+        // `static inline` one in a header is a static function of each file that includes it, as it already was
+        if (consume("inline"))   { continue; }
         if (cregisterAllowed_ && peek().kind == TokenKind::Ident && cregisterWord(peek().text) &&
             findTypedef(peek().text) == nullptr) {
             const Token &next = peekAt(1);
             static const char *const more[] = { "void", "char", "short", "int", "long", "signed", "unsigned", "float", "double",
-                                                "struct", "union", "enum", "const", "volatile", "static", "extern" };
+                                                "struct", "union", "enum", "const", "volatile", "static", "extern", "inline" };
             bool follows = peek().text == "__cregister" || (next.kind == TokenKind::Ident && findTypedef(next.text) != nullptr);
             for (const char *k : more) if (next.is(k)) follows = true;
             if (follows) { cregisterSpec_ = true; at_++; continue; }
@@ -314,7 +317,7 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
             // the specifier only where more of the declaration follows it: `int interrupt;` is a variable still
             const Token &next = peekAt(1);
             static const char *const more[] = { "void", "char", "short", "int", "long", "signed", "unsigned", "float", "double",
-                                                "struct", "union", "enum", "const", "volatile", "static", "extern" };
+                                                "struct", "union", "enum", "const", "volatile", "static", "extern", "inline" };
             bool follows = next.kind == TokenKind::Ident && (findTypedef(next.text) != nullptr || interruptWord(next.text) != 0);
             for (const char *k : more) if (next.is(k)) follows = true;
             if (follows) { interruptSpec_ = interruptWord(peek().text); at_++; continue; }

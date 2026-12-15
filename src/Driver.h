@@ -24,6 +24,7 @@ private:
     std::string program_;
     std::vector<Job> jobs_;
     std::vector<std::string> searchPath_;
+    std::vector<std::string> systemPath_;       // the standard headers' part of it (1.14)
     const Backend *backend_ = &defaultBackend();
     // Set when --version was answered, so run() leaves with 0 rather than
     // reporting a usage error the caller did not make.
@@ -39,6 +40,8 @@ private:
     bool objectOnly_ = false;
     unsigned threads_ = 0;
     std::string linkTo_;
+    std::vector<std::string> alreadyObjects_;   // .o .obj .a .lib inputs, handed to the link (1.14)
+    std::string rtsChoice_;                     // -rts=: RTS6x's directory or .lib, or "ti" (1.14)
     std::vector<std::string> temporaries_;
     std::vector<std::string> objects_;
     // One for each of temporaries_: true where the file to assemble is not this compiler's .s but an assembly source

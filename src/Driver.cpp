@@ -119,14 +119,14 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 }
 
 // **1.1 is the first version this compiler has had a number for**, numbered with the group rather than on its own - see CLAUDE.md.
-const char *cc1Version() { return "1.13"; }
+const char *cc1Version() { return "1.15"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
 
 void Driver::usage(char *file) {
     std::fprintf(stderr,
-        "%s %s - an ANSI C compiler\n"
+        "%s %s - ISO C 90 compiler\n"
         "\n"
         "usage: %s <file.c> [more.c ...] [-S|-c] [-o out] [-D n[=v]] [-U n]\n"
         "               [-I dir] [-j n] [-arch a] [-masm=m] [-g] [-time]\n"
@@ -152,9 +152,13 @@ void Driver::usage(char *file) {
         "         by default, and another host's only reaches -S, since the\n"
         "         assembler here is this machine's; tms6747 is assembled on any\n"
         "         host by asm6x, the project's own C6000 assembler (C90_AS, or\n"
-        "         the one beside this program), and linked into a .out by TI's\n"
-        "         lnk6x where CCS is (C90_TI names its C6000 compiler directory,\n"
-        "         C90_TILIB one holding rts6740_elf_eh.lib)\n"
+        "         the one beside this program), and linked into a .out by lnk6x\n"
+        "         (C90_LD, or the one beside this program) against RTS6x (-rts=\n"
+        "         names its directory or .lib, or 'ti' for TI's rts6740, which\n"
+        "         C90_TI or C90_TILIB then finds; unsaid: RTS6X, or lib/tms6747\n"
+        "         beside this program)\n"
+        "       an input named .o .obj .a or .lib, in any case, is not compiled:\n"
+        "         it is handed to the link with what the run compiles\n"
         "       -masm picks the assembly syntax for x86_64-windows: 'masm' for\n"
         "         ml64, which is the default; 'gnu' for the GNU spelling of a COFF\n"
         "         object, which clang assembles; 'gnu-elf' for the same code in\n"
@@ -462,7 +466,10 @@ std::string Driver::tiLinker() const {
         if (exe.good()) return dir + "lnk6x.exe";
         return dir + "lnk6x";
     }
-    return "lnk6x";
+    // GRIDE's own, beside this program, as cpp11 takes it (1.14)
+    std::string own = besideProgram(program_, "lnk6x.exe");
+    if (own.empty()) own = besideProgram(program_, "lnk6x");
+    return own.empty() ? std::string("lnk6x") : own;
 }
 
 // The linker command file lnk6x needs: one flat memory for the C6747 and
@@ -495,6 +502,7 @@ static const char *const kTiLinkCommands =
     "    .vm6747.eh   > RAM\n"
     "    .c6xabi.exidx > RAM\n"
     "    .c6xabi.extab > RAM\n"
+    "    vectors      > RAM\n"
     "}\n";
 
 static bool fileExists(const std::string &path) {
@@ -662,26 +670,60 @@ bool Driver::linkTi() {
     const std::string sep = hostIsWindows() ? "\\" : "/";
     std::vector<std::string> libraryDirs;
     const char *ti = std::getenv(program::env("TI").c_str());
-    if (ti != nullptr && ti[0] != '\0') libraryDirs.push_back(std::string(ti) + sep + "lib");
     const char *tilib = std::getenv(program::env("TILIB").c_str());
-    if (tilib != nullptr && tilib[0] != '\0') libraryDirs.push_back(tilib);
-    std::string rts = "rts6740_elf.lib";
-    for (const std::string &d : libraryDirs)
-        if (fileExists(d + sep + "rts6740_elf_eh.lib")) rts = "rts6740_elf_eh.lib";
+    const bool tiNamed = (ti != nullptr && ti[0] != '\0') || (tilib != nullptr && tilib[0] != '\0');
+    // **RTS6x, GRIDE's own runtime, as cpp11 links it** (1.14, the review of 2026-12-14: c90 asked TI's rts6740 of a
+    // machine that has none): -rts= names it or asks for TI's; else RTS6X, or lib/tms6747 beside this program,
+    // unless C90_TI or C90_TILIB names TI's.
+    std::string ours, rts;
+    if (rtsChoice_ != "ti") {
+        std::string want = rtsChoice_;
+        const char *env = std::getenv("RTS6X");
+        if (want.empty() && !tiNamed && env != nullptr && env[0] != '\0') want = env;
+        if (want.empty() && !tiNamed) {
+            std::string beside = besideProgram(program_, ("lib" + sep + "tms6747" + sep + "rts6x.lib").c_str());
+            if (!beside.empty()) want = beside.substr(0, beside.size() - std::strlen("rts6x.lib") - 1);
+        }
+        if (!want.empty()) {
+            const bool named = want.size() > 4 && want.compare(want.size() - 4, 4, ".lib") == 0;
+            const std::size_t cut = want.find_last_of("/\\");
+            ours = named ? (cut == std::string::npos ? std::string(".") : want.substr(0, cut)) : want;
+            rts = named ? want.substr(cut == std::string::npos ? 0 : cut + 1) : std::string("rts6x.lib");
+            if (!fileExists(ours + sep + rts)) {
+                std::fprintf(stderr, "%s: no %s in %s - -rts= names RTS6x's directory or its .lib, "
+                                     "or -rts=ti asks for TI's rts6740\n", program_.c_str(), rts.c_str(), ours.c_str());
+                return false;
+            }
+        }
+    }
+    if (!ours.empty()) {
+        libraryDirs.push_back(ours);
+    } else {
+        if (ti != nullptr && ti[0] != '\0') libraryDirs.push_back(std::string(ti) + sep + "lib");
+        if (tilib != nullptr && tilib[0] != '\0') libraryDirs.push_back(tilib);
+        rts = "rts6740_elf.lib";
+        for (const std::string &d : libraryDirs)
+            if (fileExists(d + sep + "rts6740_elf_eh.lib")) rts = "rts6740_elf_eh.lib";
+    }
+    if (!quiet_)
+        std::fprintf(stderr, "%s: linking against %s%s%s\n", program_.c_str(), ours.empty() ? "TI's " : "RTS6x, ",
+                     ours.empty() ? rts.c_str() : (ours + sep + rts).c_str(), ours.empty() && libraryDirs.empty() ? ", on lnk6x's own search path" : "");
 
     std::string command = shellQuote(tiLinker()) + " -mv6740 --abi=eabi";
     for (const std::string &d : libraryDirs) command += " -i " + shellQuote(d);
     command += " " + shellQuote(cmdfile);
     for (const std::string &o : objects) command += " " + shellQuote(o);
+    for (const std::string &o : alreadyObjects_) command += " " + shellQuote(o);
     command += " -l " + rts + " -o " + shellQuote(linkTo_);
 
     if (runTool(command) != 0) {
         std::fprintf(stderr, "%s: the linker failed - the command was:\n  %s\n",
                      program_.c_str(), command.c_str());
-        std::fprintf(stderr, "  lnk6x and rts6740_elf.lib are TI's, under CCS's C6000 "
-                             "compiler directory: C90_TI names it, C90_TILIB a "
-                             "directory holding rts6740_elf_eh.lib, C90_LD the "
-                             "linker itself.\n");
+        if (ours.empty())
+            std::fprintf(stderr, "  rts6740_elf.lib is TI's, under CCS's C6000 "
+                                 "compiler directory: C90_TI names it, C90_TILIB a "
+                                 "directory holding rts6740_elf_eh.lib, C90_LD the "
+                                 "linker; -rts= names RTS6x in its place.\n");
         return false;
     }
     return true;
@@ -713,6 +755,7 @@ bool Driver::link() {
         // -g's CodeView goes into a PDB beside the program, which is where cdb looks.
         if (debug_) command += " /debug";
         for (const std::string &o : objects) command += " " + shellQuote(o);
+        for (const std::string &o : alreadyObjects_) command += " " + shellQuote(o);
 
         command += " libcmt.lib libucrt.lib libvcruntime.lib kernel32.lib"
                    " legacy_stdio_definitions.lib oldnames.lib";
@@ -721,6 +764,7 @@ bool Driver::link() {
 
         if (debug_) command += " -g";
         for (const std::string &t : temporaries_) command += " " + shellQuote(t);
+        for (const std::string &o : alreadyObjects_) command += " " + shellQuote(o);
         command += " -o " + shellQuote(linkTo_);
 
         command += " -lm";
@@ -792,6 +836,8 @@ bool Driver::parseArguments(int argc, char **argv) {
                 return false;
             }
             threads_ = static_cast<unsigned>(value);
+        } else if (std::strncmp(argv[i], "-rts=", 5) == 0 && argv[i][5] != '\0') {
+            rtsChoice_ = argv[i] + 5;
         } else if (std::strncmp(argv[i], "-masm=", 6) == 0) {
             const char *want = argv[i] + 6;
             if (std::strcmp(want, "gnu") == 0) {
@@ -881,9 +927,31 @@ bool Driver::parseArguments(int argc, char **argv) {
         }
     }
 
+    const std::size_t givenDirectories = searchPath_.size();
     standardIncludeDirectory(argv[0]);
+    systemPath_.assign(searchPath_.begin() + static_cast<long>(givenDirectories), searchPath_.end());
 
-    if (inputs.empty()) { usage(argv[0]); return false; }
+    // **An object file is an input too** (1.14, as cpp11's since 1.97 - the review of 2026-12-14: c90 compiled
+    // HELP.OBJ as C): .o .obj .a .lib in any case are handed to the link with everything this run produces.
+    {
+        std::vector<std::string> sources;
+        for (std::size_t i = 0; i < inputs.size(); i++) {
+            const std::string &in = inputs[i];
+            const std::size_t dot = in.find_last_of('.');
+            std::string ext = dot == std::string::npos ? std::string() : in.substr(dot);
+            for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".o" || ext == ".obj" || ext == ".a" || ext == ".lib") alreadyObjects_.push_back(in);
+            else sources.push_back(in);
+        }
+        inputs.swap(sources);
+        if (!alreadyObjects_.empty() && (assemblyOnly_ || objectOnly_)) {
+            std::fprintf(stderr, "%s: %s was given with %s, and there is nothing to compile in it - an object file is an "
+                                 "input to the link step only\n", argv[0], alreadyObjects_[0].c_str(), assemblyOnly_ ? "-S" : "-c");
+            return false;
+        }
+    }
+
+    if (inputs.empty() && alreadyObjects_.empty()) { usage(argv[0]); return false; }
 
     // **-E: each input as the preprocessor leaves it, and nothing compiled** (1.10; the user's "add a feature to
     // generate a preprocessed file", with CCS 7.4 for reference). On stdout, or in the file -o names; TI's spelling,
@@ -904,7 +972,7 @@ bool Driver::parseArguments(int argc, char **argv) {
                 const std::size_t dot = leaf.rfind('.');
                 to = (dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot)) + ".pp";
             }
-            const Source src = Preprocessor(in, searchPath_, macrosFor()).run();
+            const Source src = Preprocessor(in, searchPath_, macrosFor()).systemDirectories(systemPath_).run();
             if (to.empty()) { std::fputs(src.text().c_str(), stdout); continue; }
             std::ofstream file(to.c_str(), std::ios::binary);
             if (!file) { std::fprintf(stderr, "%s: cannot write %s\n", argv[0], to.c_str()); return false; }
@@ -1033,7 +1101,7 @@ bool Driver::compile(const Job &job) {
     TypeTable types;
 
     auto t0 = Clock::now();
-    Source src = Preprocessor(job.input, searchPath_, macrosFor()).run();
+    Source src = Preprocessor(job.input, searchPath_, macrosFor()).systemDirectories(systemPath_).run();
     // **The preprocessed text beside a compile** (1.10): where GRIDE_PREPROCESS_DIR names a folder, <name>.pp is
     // written there and the compile goes on - cl6x's --preproc_with_compile. An outlook's "Preprocess File" is a
     // compile of the one file with the variable set, so the text is what this compile, with the project's own

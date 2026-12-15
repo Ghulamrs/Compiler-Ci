@@ -794,14 +794,14 @@ void Preprocessor::directive(const std::string &line, int fileIndex, int lineNo)
             }
             m.file = fileIndex;
             m.line = lineNo;
-            macros_[name] = m;
+            defineMacro(name, m, fileIndex, lineNo, line, nameStart);
             return;
         }
         Macro m;
         m.body = trim(stripComments(rest.substr(j)));
         m.file = fileIndex;
         m.line = lineNo;
-        macros_[name] = m;
+        defineMacro(name, m, fileIndex, lineNo, line, nameStart);
         return;
     }
     if (what == "undef") {
@@ -996,4 +996,59 @@ Source Preprocessor::run() {
     files_.push_back(path_);
     processFile(path_, 0);
     return Source(path_, out_, files_, lines_);
+}
+
+// a file found in one of the compiler's own header folders (Driver's standard ones), in any case and either slash
+bool Preprocessor::inSystemDirectory(int file) const {
+    if (file < 0 || static_cast<std::size_t>(file) >= files_.size()) return false;
+    auto norm = [](std::string s) {
+        for (char &c : s) { if (c == '\\') c = '/'; else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
+        return s;
+    };
+    const std::string f = norm(files_[static_cast<std::size_t>(file)]);
+    for (const std::string &d : systemDirs_) {
+        std::string dir = norm(d);
+        if (!dir.empty() && dir.back() != '/') dir += '/';
+        if (!dir.empty() && f.compare(0, dir.size(), dir) == 0) return true;
+    }
+    return false;
+}
+
+// **A macro defined again** (1.14; the review of 2026-12-14 - c90 said nothing, where cpp11 refused or warned): the
+// same definition is no news (C90 6.8.3: the same parameters and the same replacement, its white space aside); a
+// different one is said - as the library's against the program's, or as the program's own twice - and the later is
+// taken, as cl6x and gcc take it. A warning, not an error: old TI and board sources define a macro twice, and C90
+// asks a diagnostic, not a refusal.
+void Preprocessor::defineMacro(const std::string &name, Macro m, int fileIndex, int lineNo, const std::string &line,
+                               std::size_t column) {
+    auto squeezed = [](const std::string &s) {
+        std::string r;
+        bool space = false;
+        for (char c : s) {
+            if (std::isspace(static_cast<unsigned char>(c))) { space = !r.empty(); continue; }
+            if (space) r += ' ';
+            space = false;
+            r += c;
+        }
+        return r;
+    };
+    auto it = macros_.find(name);
+    if (it != macros_.end() && it->second.line != 0) {
+        const Macro &o = it->second;
+        const bool same = o.functionLike == m.functionLike && o.variadic == m.variadic && o.params == m.params &&
+                          squeezed(o.body) == squeezed(m.body);
+        if (!same) {
+            const std::string there = files_[static_cast<std::size_t>(o.file)] + ":" + std::to_string(o.line);
+            if (inSystemDirectory(o.file) && !inSystemDirectory(fileIndex))
+                warn(fileIndex, lineNo, line, column, "'" + name + "' was defined differently at " + there +
+                     ", a header of the library's - this program's definition is the one taken");
+            else if (inSystemDirectory(fileIndex) && !inSystemDirectory(o.file))
+                warn(fileIndex, lineNo, line, column, "'" + name + "' is defined again here, by a header of the " +
+                     "library's, differently from the program's at " + there + " - the library's is the one taken from here on");
+            else
+                warn(fileIndex, lineNo, line, column, "'" + name + "' is a macro already, defined differently at " + there +
+                     " - C90 6.8.3 asks for one definition; this later one is taken");
+        }
+    }
+    macros_[name] = m;
 }

@@ -57,7 +57,10 @@ bool Lexer::isKeyword(const std::string &word) {
         "static", "extern", "const", "register", "volatile",
         "struct", "union", "enum", "typedef",
         "for", "do", "break", "continue",
-        "switch", "case", "default", "goto"
+        "switch", "case", "default", "goto",
+        // 1.15 (2026-12-14, the user's U-Boot driver: `static inline struct winbond_spi_flash *to_...`): TI's cl6x takes
+        // inline in C as its own, and __inline and __inline__ are read as inline below
+        "inline"
     };
     for (const char *k : kw)
         if (word == k) return true;
@@ -204,6 +207,7 @@ std::vector<Token> Lexer::tokenize() {
             while (i < s.size() && identCont(s[i])) i++;
             Token t;
             t.text = s.substr(start, i - start);
+            if (t.text == "__inline" || t.text == "__inline__") t.text = "inline";      // TI's, GCC's and Microsoft's spellings
             t.kind = isKeyword(t.text) ? TokenKind::Keyword : TokenKind::Ident;
             t.pos = start;
             out.push_back(std::move(t));
