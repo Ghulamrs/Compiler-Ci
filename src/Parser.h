@@ -143,6 +143,10 @@ private:
     std::vector<int> blockStack_;
 
     bool atFunctionBody_ = false;
+    bool inlineAllowed_ = false;                  // `inline` may be read: a declaration's specifiers (1.17)
+    bool sawInline_ = false;                      // and it was
+    std::set<std::string> externalFns_;           // functions declared here other than inline alone (1.17)
+    std::vector<StmtPtr> bodyPrologue_;   // statements the next function body starts with (1.17: old-style parameters)
     int frameSize_ = 0;
     const Type *returnType_ = nullptr;
     std::string functionName_;
@@ -207,6 +211,7 @@ private:
     ExprPtr cregisterWrite(const std::string &name, ExprPtr value, std::size_t pos);
     static bool isCregisterRead(const Expr &e, std::string &name);
     bool interruptAllowed_ = false;
+    bool implicitIntAllowed_ = false;   // 1.18: a file-scope declaration with no specifier at all is int (TI warns)
     int interruptSpec_ = 0;
     std::map<std::string, int> interruptFns_;
 
@@ -260,6 +265,9 @@ private:
                          const std::vector<const Type *> &params,
                          bool variadic, bool defining, std::size_t pos, bool prototype = true);
     ExprPtr defaultPromote(ExprPtr e);
+    void functionParameter(Declared &pd);
+    void inlineOnFunctionOnly(const Type *base, StorageClass sc);
+    static bool functionTypesAgree(const Type *a, const Type *b);
     void oldStyleParameters(const std::vector<std::pair<std::string, std::size_t> > &names,
                             std::vector<const Type *> &params, std::vector<Param> &slots);
     const Signature &lookupFunction(const std::string &name, std::size_t pos) const;
@@ -344,6 +352,7 @@ private:
 
     long long constantExpression(const char *what);
     bool fold(const Expr &e, long long *out, std::size_t pos) const;
+    bool foldIntegerAddress(const Expr &e, long long *out, std::size_t pos) const;
 
     void typedefFunctionSuffix(Declared &td);
 

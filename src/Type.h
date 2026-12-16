@@ -90,6 +90,10 @@ public:
     const Type *returns() const { return pointee_; }
     const std::vector<const Type *> &params() const { return params_; }
     bool isVariadicFn() const { return variadic_; }
+    // `()` outside a definition (1.17, 6.5.4.3): no information about the parameters - `int (*p)();`, a typedef
+    // `handler()`, a member `int (*fn)();`. Calls through it are unchecked, and it is compatible with a prototype
+    // of the same return type whose parameters are not changed by the default promotions.
+    bool isUnprototyped() const { return unprototyped_; }
     bool isFunction() const { return kind_ == Kind::Function; }
     bool isFunctionPointer() const {
         return kind_ == Kind::Pointer && pointee_ != nullptr && pointee_->isFunction();
@@ -104,6 +108,7 @@ private:
 
     std::vector<const Type *> params_;
     bool variadic_ = false;
+    bool unprototyped_ = false;
 
     std::string tag_;
     std::vector<Member> members_;
@@ -120,7 +125,7 @@ public:
     const Type *pointerTo(const Type *t);
     const Type *arrayOf(const Type *t, long long length);
     const Type *functionType(const Type *returns,
-                             std::vector<const Type *> params, bool variadic);
+                             std::vector<const Type *> params, bool variadic, bool unprototyped = false);
 
     Type *structType(Kind kind, const std::string &tag);
     Type *anonymousStruct(Kind kind);

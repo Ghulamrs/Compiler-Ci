@@ -27,6 +27,7 @@ int Type::align(const Target &t) const {
 }
 
 std::string Type::parameterList() const {
+    if (unprototyped_) return "()";
     std::string s = "(";
     for (std::size_t i = 0; i < params_.size(); i++)
         s += (i ? ", " : "") + params_[i]->describe();
@@ -50,14 +51,15 @@ std::string Type::describe() const {
 
 const Type *TypeTable::functionType(const Type *returns,
                                     std::vector<const Type *> params,
-                                    bool variadic) {
+                                    bool variadic, bool unprototyped) {
     for (Type *d : derived_)
         if (d->kind() == Kind::Function && d->pointee() == returns &&
-            d->variadic_ == variadic && d->params_ == params)
+            d->variadic_ == variadic && d->params_ == params && d->unprototyped_ == unprototyped)
             return d;
     Type *t = new Type(Kind::Function, returns, -1);
     t->params_ = std::move(params);
     t->variadic_ = variadic;
+    t->unprototyped_ = unprototyped;
     derived_.push_back(t);
     return derived_.back();
 }

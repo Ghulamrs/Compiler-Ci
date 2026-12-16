@@ -83,8 +83,19 @@ void Tms6747::movImm(const char *reg, long long value) {
 // A symbol as the assembler sees it. The parser names string literals
 // `.L.str.N`, GNU style; a leading dot reads as a directive, so it is dropped:
 // `L.str.N` beside the `L.` code labels, tiSpelling respelling the rest.
+// A C name that is also a register's - a0 to a31, B0 to B31, any case, as asm6x reads a register - is
+// written ||name||, TI's escape for a symbol (cl6x writes every C name so): `int B3(int)` stays a function and
+// its object's symbol is B3, as TI's compilers make it.
+// Three tests that must stay equal: this one, cpp11's copy (C++Optimize\src\backend\Tms6747.cpp, registerLike) and
+// asm6x's reg_name (TI\ASM6x\src\c6x.cpp). A name asm6x comes to read as a register - SP, DP, FP - is added to all three.
+static bool registerLike(const std::string &s) {
+    if (s.size() < 2 || s.size() > 3 || (s[0] != 'A' && s[0] != 'B' && s[0] != 'a' && s[0] != 'b')) return false;
+    for (std::size_t i = 1; i < s.size(); i++) if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+    return std::atoi(s.c_str() + 1) <= 31;
+}
 std::string Tms6747::symName(const std::string &sym) {
-    return sym[0] == '.' ? sym.substr(1) : sym;
+    const std::string s = sym[0] == '.' ? sym.substr(1) : sym;
+    return registerLike(s) ? "||" + s + "||" : s;
 }
 
 // The TI assembler admits no dot inside a name, `$` it does: the finished text
@@ -114,6 +125,14 @@ static std::string tiSpelling(const std::string &text) {
 // The TI assembler takes an undefined name for an error unless it is
 // declared: the finished text is read once more, and every name it uses but
 // neither defines nor declares - printf, the helpers, the runtime - gets a .ref.
+// The end of a name written ||name|| at i, or 0.
+static std::size_t quotedAt(const std::string &line, std::size_t i) {
+    if (line.compare(i, 2, "||") != 0 || i + 2 >= line.size() || !(std::isalpha(static_cast<unsigned char>(line[i + 2])) || line[i + 2] == '_')) return 0;
+    std::size_t j = i + 2;
+    while (j < line.size() && (std::isalnum(static_cast<unsigned char>(line[j])) || line[j] == '_' || line[j] == '$')) j++;
+    return line.compare(j, 2, "||") == 0 ? j + 2 : 0;
+}
+
 static std::string tiExternals(const std::string &text) {
     std::set<std::string> defined, used;
     std::istringstream in(text);
@@ -124,7 +143,7 @@ static std::string tiExternals(const std::string &text) {
         size_t first = line.find_first_not_of(" \t");
         if (first == std::string::npos) continue;
         // In a packet (the scheduler's `||`, -O1 and above): an instruction, not a label - as cpp11's reads it.
-        if (line.compare(0, 2, "||") == 0) { line = "\t" + line.substr(2); first = 1; }
+        if (line.compare(0, 2, "||") == 0 && !quotedAt(line, 0)) { line = "\t" + line.substr(2); first = 1; }
         bool label = first == 0;
         if (line[first] == '[') {                                   // a predicate
             cut = line.find(']', first);
@@ -134,6 +153,7 @@ static std::string tiExternals(const std::string &text) {
         for (size_t i = 0; i < line.size();) {
             char c = line[i];
             if (c == '"') { cut = line.find('"', i + 1); i = cut == std::string::npos ? line.size() : cut + 1; continue; }
+            if (std::size_t q = quotedAt(line, i)) { words.push_back(line.substr(i, q - i)); i = q; continue; }   // ||B3||, a symbol
             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '$' && c != '.') { i++; continue; }
             size_t j = i;
             while (j < line.size() && (std::isalnum(static_cast<unsigned char>(line[j])) || line[j] == '_' ||
@@ -502,12 +522,15 @@ void Tms6747::visit(const Assign &n) {
     const MemberAccess *bf = dynamic_cast<const MemberAccess *>(&n.target());
     if (bf != nullptr && !bf->isBitField()) bf = nullptr;
 
+    // A struct's value is its address, one word; a long long or a double is
+    // the pair A5:A4, and both words are kept - the address may use A5.
+    const bool byAddress = n.type()->isStructOrUnion();
     n.value().accept(*this);        // A4 = value (a struct's is its address)
-    push();                         // save the value
+    if (byAddress) push(); else pushValue(n.type());    // save the value
     if (bf) bitFieldUnitAddr(*bf);  // A4 = the unit's address
     else    genAddr(n.target());    // A4 = address
     out_ << "\tMV\tA4, A6\n";        // A6 = address
-    pop("A4");                       // A4 = value again
+    if (byAddress) pop("A4"); else popValue(n.type(), "A4");   // A5:A4 = value again
     if (bf) { bitFieldInsert(*bf); return; }
     if (n.type()->isStructOrUnion()) {
         copyBlock(n.type()->size(target_), "A4", "A6", n.type()->align(target_));
@@ -926,7 +949,7 @@ void Tms6747::visit(const Call &n) {
     if (n.callee() != nullptr) pop("B1");
     if (sret) localAddr(n.resultSlot(), "A3");    // where the result goes
 
-    call(n.callee() != nullptr ? "B1" : n.name());
+    call(n.callee() != nullptr ? "B1" : symName(n.name()));
     spAdjust(area);
     if (pair) { localAddr(n.resultSlot(), "A3"); storePair(n.type()->size(target_), n.type()->align(target_)); }
     if (sret || pair) localAddr(n.resultSlot(), "A4");    // the value: its address
@@ -1071,10 +1094,10 @@ void Tms6747::emitGlobal(const Global &g, Segment seg) {
     // The type's own alignment: the x86/arm64 rule that lifts a 16-byte object
     // to 16 is those ABIs', not TI's.
     int align = g.type->align(target_);
-    if (!g.isStatic) out_ << "\t.global " << g.name << "\n";
+    if (!g.isStatic) out_ << "\t.global " << symName(g.name) << "\n";
 
     if (seg == Segment::Bss) {
-        out_ << "\t.bss\t" << g.name << ", " << size << ", " << align << "\n";
+        out_ << "\t.bss\t" << symName(g.name) << ", " << size << ", " << align << "\n";
         return;
     }
     // **A scalar goes where TI's code can reach it through DP**: `.neardata`
@@ -1086,7 +1109,7 @@ void Tms6747::emitGlobal(const Global &g, Segment seg) {
     else        out_ << (constant ? "\t.sect\t\".const\"\n" : "\t.data\n");
 
     if (align > 1) out_ << "\t.align\t" << align << "\n";
-    out_ << g.name << ":\n";
+    out_ << symName(g.name) << ":\n";
     int at = 0;
     for (const GlobalPiece &p : g.init) {
         if (p.offset > at) out_ << "\t.space\t" << (p.offset - at) << "\n";
@@ -1229,7 +1252,7 @@ static std::string debugName(const Type *t) {
 // code by its begin and end label (phase F): the debugger lists it only while the stop is inside.
 void Tms6747::emitVariables(const Function &fn) {
     if (lineSource() == nullptr) return;
-    out_ << "\t.dwtag\tDW_TAG_subprogram, DW_AT_name(\"" << fn.name() << "\"), DW_AT_low_pc(" << fn.name() << ")\n";
+    out_ << "\t.dwtag\tDW_TAG_subprogram, DW_AT_name(\"" << fn.name() << "\"), DW_AT_low_pc(" << symName(fn.name()) << ")\n";
     emitScope(fn, 0);
     out_ << "\t.dwendtag\n";
 }
@@ -1387,9 +1410,9 @@ void Tms6747::emitFunction(const Function &fn) {
 
     out_ << "\t.text\n";
     // an interrupt service routine: its entry at the name, the function itself under <name>$body
-    const std::string entry = fn.interrupt() != 0 ? fn.name() + "$body" : fn.name();
-    if (fn.interrupt() != 0) out_ << interruptEntry(fn.name(), entry, fn.isStatic(), fn.interrupt() == 2);
-    else if (!fn.isStatic()) out_ << "\t.global " << fn.name() << "\n";
+    const std::string entry = fn.interrupt() != 0 ? fn.name() + "$body" : symName(fn.name());
+    if (fn.interrupt() != 0) out_ << interruptEntry(symName(fn.name()), entry, fn.isStatic(), fn.interrupt() == 2);
+    else if (!fn.isStatic()) out_ << "\t.global " << symName(fn.name()) << "\n";
     out_ << entry << ":\n";
     markLine(fn.pos());                                   // -g: the function's own line, as cl6x's first .dwpsn names it
     emitVariables(fn);

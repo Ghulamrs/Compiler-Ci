@@ -656,6 +656,11 @@ void MasmSpelling::preamble(std::ostream &sink) {
         sink << "OPTION NOKEYWORD:<" << g << ">\n";
     if (!unreserved_.empty()) sink << "\n";
 
+    // **A PROC is this file's own unless PUBLIC says otherwise** (1.17), as cpp11 writes it: MASM makes every PROC
+    // public by default, so a static function - and an inline definition, which is this file's own - was public too,
+    // and two files with a `static int h(void)` each failed to link with LNK2005 (found beside Fable 5.2's review of
+    // 2026-12-15). The functions that are external are listed PUBLIC just below.
+    sink << "OPTION PROC:PRIVATE\n\n";
     for (const std::string &e : exported_)
         sink << "PUBLIC " << mangle(e) << "\n";
     for (const std::string &r : referenced_)

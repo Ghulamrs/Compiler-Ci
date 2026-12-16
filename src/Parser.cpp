@@ -301,8 +301,16 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
         if (consume("register")) { *storage = StorageRegister; continue; }
         if (consume("auto"))     { *storage = StorageAuto; continue; }
         // **inline** (1.15): a request, as C99 has it and cl6x takes it in C - the function is compiled as any other, and a
-        // `static inline` one in a header is a static function of each file that includes it, as it already was
-        if (consume("inline"))   { continue; }
+        // `static inline` one in a header is a static function of each file that includes it, as it already was. Only
+        // where a declaration of a function may stand (1.17): `inline int x;`, a parameter, a member or a type name is
+        // refused, as cl refuses them (C2433) and C99 6.7.4/2 asks.
+        if (peek().is("inline")) {
+            if (!inlineAllowed_)
+                src_.fail(peek().pos, "'inline' is for a function, and this is no declaration of one");
+            at_++;
+            sawInline_ = true;
+            continue;
+        }
         if (cregisterAllowed_ && peek().kind == TokenKind::Ident && cregisterWord(peek().text) &&
             findTypedef(peek().text) == nullptr) {
             const Token &next = peekAt(1);
@@ -384,9 +392,15 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
     if (isInt || isSigned || isUnsigned)
         return types_.get(isUnsigned ? Kind::UInt : Kind::Int);
 
-    if (*storage != StorageNone || quals->isConst || quals->isVolatile)
-        src_.fail(start, "this declaration has no type - C90 would read it as "
-                         "'int', and this compiler does not guess; write the type");
+    // 1.18: C90's implicit int, as TI's compilers take it (cl6x 8.2.2, 8.3.13, 8.5.0: "explicit type is missing
+    // ("int" assumed)", a warning) - with a storage class or a qualifier anywhere, and at file scope with no
+    // specifier at all before a declarator (f(a) { ... }, x;). 1.17 refused it.
+    if (*storage != StorageNone || quals->isConst || quals->isVolatile ||
+        (implicitIntAllowed_ && ((peek().kind == TokenKind::Ident && findTypedef(peek().text) == nullptr) ||
+                                 peek().is("*") || peek().is("(")))) {
+        src_.warn(start, "this declaration has no type - C90 reads it as 'int', as TI's compilers do; write the type");
+        return types_.get(Kind::Int);
+    }
     src_.fail(start, "expected a type");
 }
 
@@ -441,7 +455,7 @@ Parser::Declared Parser::declarator(const Type *base, bool nameOptional,
             std::vector<const Type *> params;
             bool variadic = false;
             parameterTypes(params, variadic);
-            outer = types_.functionType(base, std::move(params), variadic);
+            outer = types_.functionType(base, std::move(params), variadic, listWasEmpty_);
         } else {
             outer = arraySuffix(base, posOuter);
         }
@@ -536,6 +550,20 @@ static bool isNullConstant(const Expr &e) {
     return n != nullptr && n->type()->isInteger() && n->value() == 0;
 }
 
+// **Two function types, one of them with no parameter information, are compatible** (1.17, 6.5.4.3): the same return
+// type, and the prototype neither variadic nor with a parameter the default promotions change (char, short, float).
+// `int (*p)() = add;`, `qsort(..., cmp)` with `int cmp();`, `int (*g)(int) = inc;` with `int inc();` - 1.13 gave
+// `()` no parameter information on a function's own declaration only, and every other such type was `(void)`.
+bool Parser::functionTypesAgree(const Type *a, const Type *b) {
+    if (!a->isFunction() || !b->isFunction() || a->returns() != b->returns()) return false;
+    if (a->isUnprototyped() && b->isUnprototyped()) return true;
+    const Type *proto = a->isUnprototyped() ? b : b->isUnprototyped() ? a : nullptr;
+    if (proto == nullptr || proto->isVariadicFn()) return false;
+    for (const Type *p : proto->params())
+        if (p->kind() == Kind::Float || (p->isInteger() && p->kind() < Kind::Int)) return false;
+    return true;
+}
+
 void Parser::checkAssignable(const Expr &from, const Type *to, std::size_t pos,
                              const std::string &what) const {
     const Type *ft = from.type();
@@ -551,6 +579,7 @@ void Parser::checkAssignable(const Expr &from, const Type *to, std::size_t pos,
 
     if (to->isPointer() && ft->isPointer()) {
         if (to->pointee()->isVoid() || ft->pointee()->isVoid()) return;
+        if (functionTypesAgree(to->pointee(), ft->pointee())) return;
         refuse(" - a cast says you meant it");
     }
     if (to->isPointer() && ft->isInteger()) {
@@ -807,6 +836,7 @@ void Parser::oldStyleParameters(const std::vector<std::pair<std::string, std::si
             src_.fail(pscPos, "'register' is the only storage class a parameter may have");
         for (;;) {
             Declared pd = declarator(pt, false);
+            functionParameter(pd);
             bool listed = false;
             for (std::size_t i = 0; i < names.size(); i++) if (names[i].first == pd.name) listed = true;
             if (!listed) src_.fail(pd.pos, "'" + pd.name + "' is not in this function's list of parameters");
@@ -826,14 +856,26 @@ void Parser::oldStyleParameters(const std::vector<std::pair<std::string, std::si
         if (declared->isVoid()) src_.fail(names[i].second, "'" + names[i].first + "' cannot have type void");
         const Type *arrives = declared->kind() == Kind::Float ? types_.doubleType()
                             : declared->isInteger() ? promote(declared) : declared;
-        if (arrives != declared)
-            src_.warn(s->second.pos, "'" + names[i].first + "' is declared '" + declared->describe() + "' in an old-style "
-                                     "definition, and arrives as '" + arrives->describe() + "', promoted by its caller: it "
-                                     "is taken as '" + arrives->describe() + "' here - a prototype keeps '" +
-                                     declared->describe() + "'");
+        // **The value arrives promoted and is converted to the declared type on entry** (1.17, 6.7.1: "On entry
+        // to the function the value of each argument expression shall be converted to the type of its
+        // corresponding parameter, as if by assignment to the parameter"). 1.13 took the parameter as the
+        // promoted type itself, so `char c` held 257 and sizeof c was 4 (Fable 5.2's review of 2026-12-15). The
+        // slot the caller fills is a hidden one of the promoted type; the name is a local of the declared type,
+        // assigned from it before the body's first statement.
         inParams_ = true;
-        const int off = declare(names[i].first, arrives, names[i].second);
+        const int off = declare(arrives != declared ? "$arg_" + names[i].first : names[i].first, arrives,
+                                names[i].second);
         inParams_ = false;
+        if (arrives != declared) {
+            const int own = declare(names[i].first, declared, names[i].second);
+            ExprPtr from(Var::local("$arg_" + names[i].first, off));
+            from->setType(arrives);
+            ExprPtr to(Var::local(names[i].first, own));
+            to->setType(declared);
+            ExprPtr a(new Assign(std::move(to), convert(std::move(from), declared)));
+            a->setType(declared);
+            bodyPrologue_.push_back(StmtPtr(new ExprStmt(std::move(a))));
+        }
         if (s != said.end()) { locals_.back().isConst = s->second.isConst; locals_.back().isRegister = s->second.isRegister; }
         params.push_back(arrives);
         slots.push_back(Param{ arrives, off });
@@ -853,6 +895,7 @@ void Parser::parameterTypes(std::vector<const Type *> &params, bool &variadic) {
         Qualifiers pquals;
         const Type *pt = specifiers(&psc, &pquals);
         Declared pd = declarator(pt, true);
+        functionParameter(pd);
         if (pd.type->isArray()) pd.type = types_.pointerTo(pd.type->pointee());
         if (pd.type->isVoid())
             src_.fail(pd.pos, "'void' is only a parameter list on its own");
@@ -860,6 +903,31 @@ void Parser::parameterTypes(std::vector<const Type *> &params, bool &variadic) {
         if (consume(")")) break;
         expect(",");
     }
+    listWasEmpty_ = false;
+}
+
+// **A parameter declared as a function is a pointer to one** (1.17, 6.7.1): `int apply(int f(int), int v)` - the
+// declarator stopped at the name, and the list after it was refused as "expected ','" (Fable 5.2's review of 2026-12-15).
+// `inline` read in a declaration's specifiers: the declaration must be of a function - looked ahead at, and nothing read.
+void Parser::inlineOnFunctionOnly(const Type *base, StorageClass sc) {
+    const std::size_t save = at_;
+    const std::size_t pos = peek().pos;
+    bool fn = false;
+    if (sc != StorageTypedef && !peek().is(";")) {
+        Declared d = declarator(base);
+        fn = d.type->isFunction() || d.paramsAt != 0 || peek().is("(");
+    }
+    at_ = save;
+    if (!fn) src_.fail(pos, "'inline' is for a function, and this declares no function");
+}
+
+void Parser::functionParameter(Declared &pd) {
+    if (!peek().is("(")) return;
+    std::vector<const Type *> ps;
+    bool variadic = false;
+    parameterTypes(ps, variadic);
+    pd.type = types_.pointerTo(types_.functionType(pd.type, std::move(ps), variadic, listWasEmpty_));
+    listWasEmpty_ = false;
 }
 
 ExprPtr Parser::pointerAdd(ExprPtr p, ExprPtr n) {
@@ -1154,8 +1222,8 @@ ExprPtr Parser::primary(Program *program) {
         if (const Signature *sig = findFunction(name)) {
             Var *v = Var::global(name);
             ExprPtr target(v);
-            const Type *fn = types_.functionType(sig->returns, sig->params,
-                                                 sig->variadic);
+            const Type *fn = types_.functionType(sig->returns, sig->params, sig->variadic,
+                                                 (sig->implicit || sig->unprototyped) && !sig->variadic);
             target->setType(fn);
             ExprPtr n(new Unary('&', std::move(target)));
             n->setType(types_.pointerTo(fn));
@@ -1644,24 +1712,24 @@ void Parser::flattenScalar(const Type *type, Init &in, int base,
         // **An integer constant cast to a pointer** (1.12): `(UART_REGS *)0x01C42000`, a device's registers by their
         // address - C99's address constant (6.6/9), and the other constant expression C90 lets an implementation
         // take (6.4), which every compiler for a device does. The casts between pointers it went through are kept.
-        const Expr *inner = value.get();
-        while (const Cast *c = dynamic_cast<const Cast *>(inner)) {
-            if (!c->value().type()->isPointer()) {
-                long long a;
-                if (c->type()->isPointer() && c->value().type()->isInteger() && fold(c->value(), &a, in.pos)) {
-                    const int width = type->size(target_);
-                    if (width < 8) a = static_cast<long long>(static_cast<unsigned long long>(a) &
-                                                              ((1ULL << (8 * width)) - 1));
-                    out.push_back(GlobalPiece{ base, width, a, std::string() });
-                    return;
-                }
-                break;
-            }
-            inner = &c->value();
+        long long a;
+        if (foldIntegerAddress(*value, &a, in.pos)) {
+            const int width = type->size(target_);
+            if (width < 8) a = static_cast<long long>(static_cast<unsigned long long>(a) &
+                                                      ((1ULL << (8 * width)) - 1));
+            out.push_back(GlobalPiece{ base, width, a, std::string() });
+            return;
         }
     }
 
     long long v;
+    // `(unsigned long)(char *)0x3000`: such an address made a number again (1.17)
+    if (type->isInteger()) if (const Cast *c = dynamic_cast<const Cast *>(value.get()))
+        if (c->value().type()->isPointer() && foldIntegerAddress(c->value(), &v, in.pos)) {
+            v = narrowTo(v, type);
+            out.push_back(GlobalPiece{ base, type->size(target_), v, std::string() });
+            return;
+        }
     if (!fold(*value, &v, in.pos))
         src_.fail(in.pos, "expected a constant initialiser, and this is not an "
                           "integer constant expression");
@@ -1669,12 +1737,32 @@ void Parser::flattenScalar(const Type *type, Init &in, int base,
     out.push_back(GlobalPiece{ base, type->size(target_), v, std::string() });
 }
 
+// **An address made of an integer constant** (1.12, 1.17): `(T *)0x01C42000` through any casts between pointers, and
+// (1.17) such an address plus or minus an integer constant - `(int *)0x1000 + 4`, `(char *)0x1000 - 1`: C99's address
+// constant (6.6/9), which cl and cpp11 take; 1.12 took the cast alone (Fable 5.2's review of 2026-12-15).
+bool Parser::foldIntegerAddress(const Expr &e, long long *out, std::size_t pos) const {
+    if (!e.type()->isPointer()) return false;
+    if (const Cast *c = dynamic_cast<const Cast *>(&e)) {
+        if (c->value().type()->isPointer()) return foldIntegerAddress(c->value(), out, pos);
+        return c->value().type()->isInteger() && fold(c->value(), out, pos);
+    }
+    if (const Binary *b = dynamic_cast<const Binary *>(&e)) {
+        long long a, n;
+        if ((b->op() == BinOp::Add || b->op() == BinOp::Sub) && b->rhs().type()->isInteger() &&
+            foldIntegerAddress(b->lhs(), &a, pos) && fold(b->rhs(), &n, pos)) {
+            *out = b->op() == BinOp::Add ? a + n : a - n;
+            return true;
+        }
+    }
+    return false;
+}
+
 void Parser::typedefFunctionSuffix(Declared &td) {
     if (!peek().is("(")) return;
     std::vector<const Type *> params;
     bool variadic = false;
     parameterTypes(params, variadic);
-    td.type = types_.functionType(td.type, std::move(params), variadic);
+    td.type = types_.functionType(td.type, std::move(params), variadic, listWasEmpty_);
 }
 
 bool Parser::foldAddress(const Expr &e, std::string *sym, long long *off) const {
@@ -1872,7 +1960,7 @@ ExprPtr Parser::postfix() {
             const Type *fn = n->type()->pointee();
             std::string called = n->type()->describe();
             n = finishCall(called, std::move(n), fn->returns(), fn->params(),
-                           fn->isVariadicFn(), pos);
+                           fn->isVariadicFn(), pos, fn->isUnprototyped());
             continue;
         }
 
@@ -1974,6 +2062,7 @@ ExprPtr Parser::unary() {
         return n;
     }
     if (consume("&")) {
+        const bool ofStar = peek().is("*"), ofAmp = peek().is("&");
         ExprPtr v = castExpr();
         if (const MemberAccess *m = dynamic_cast<const MemberAccess *>(v.get()))
             if (m->isBitField())
@@ -1994,6 +2083,22 @@ ExprPtr Parser::unary() {
         if (dynamic_cast<const Call *>(v.get()) != nullptr)
             src_.fail(pos, "a call is not an lvalue, and its address cannot be "
                            "taken - assign it to something first");
+        // &f, f a function: a function's name already stands for its address here (primary() gives &f), and C
+        // makes &f that same pointer - 1.15 took the address again, 'void (*)(void) *', and refused example(&f).
+        // `&*pf` (1.17): `*pf` is a function designator, and & of it is pf's value again - 1.16 did it for a name only,
+        // and `&*pf` was the address of the variable pf (Fable 5.2's review of 2026-12-15). `& &f` is refused: &f is
+        // no lvalue (6.3.3.2).
+        // `*pf` stands as pf's value itself, no `*` node (the `*` of a pointer to a function pointer is one).
+        if (ofStar && v->type()->isFunctionPointer() && !(dynamic_cast<const Unary *>(v.get()) != nullptr &&
+                                                       static_cast<const Unary *>(v.get())->op() == '*'))
+            return v;
+        if (const Unary *u = dynamic_cast<const Unary *>(v.get()))
+            if (u->op() == '&' && u->operand().type()->isFunction()) {
+                if (ofAmp)
+                    src_.fail(pos, "'&' of a function's address - the address is a value, not an lvalue, and has no "
+                                   "address of its own");
+                return v;
+            }
         const Type *of = v->type();
         ExprPtr n(new Unary('&', std::move(v)));
         n->setType(types_.pointerTo(of));
@@ -2454,7 +2559,11 @@ StmtPtr Parser::declarationBody() {
     const std::size_t specPos = peek().pos;
     cregisterSpec_ = false;
     cregisterAllowed_ = true;
+    sawInline_ = false;
+    inlineAllowed_ = true;
     const Type *base = specifiers(&sc, &quals);
+    inlineAllowed_ = false;
+    if (sawInline_) inlineOnFunctionOnly(base, sc);
     cregisterAllowed_ = false;
     const int baseEnum = lastEnum_;
 
@@ -2535,6 +2644,11 @@ StmtPtr Parser::declarationBody() {
             staticSymbols_.push_back(symbol);
             std::vector<GlobalPiece> pieces;
             bool hasInit = false;
+            // **In scope in its own initialiser, as an automatic one is** (1.17, 6.1.2.1): `static struct node n = { &n };`
+            // - 1.13 did it for automatic objects only (Fable 5.2's review of 2026-12-15). An array the initialiser
+            // sizes is declared after it, when its type is known.
+            const bool staticSized = !(d.type->isArray() && d.type->length() < 0);
+            if (staticSized) declareStaticLocal(d.name, d.type, d.pos, symbol);
             if (consume("=")) {
                 Init in = parseInitialiser();
                 if (d.type->isArray() && d.type->length() < 0)
@@ -2546,7 +2660,7 @@ StmtPtr Parser::declarationBody() {
                 src_.fail(d.pos, "'" + d.name + "' has no length and no initialiser "
                                  "to take one from");
             }
-            declareStaticLocal(d.name, d.type, d.pos, symbol);
+            if (!staticSized) declareStaticLocal(d.name, d.type, d.pos, symbol);
             fnVars_.back().enumType = enumOf(d.type, base, baseEnum);
             locals_.back().isConst = d.objectIsConst(quals.isConst);
             current_->globals.push_back(Global{ symbol, d.type, std::move(pieces),
@@ -2830,6 +2944,7 @@ StmtPtr Parser::block() {
     atFunctionBody_ = false;
     int scope = isBody ? 0 : enterBlock();
     std::vector<StmtPtr> body;
+    if (isBody) { body.swap(bodyPrologue_); bodyPrologue_.clear(); }   // an old-style definition's conversions
     while (!peek().is("}")) {
         if (peek().kind == TokenKind::End)
             src_.fail(peek().pos, "unclosed '{'");
@@ -2991,7 +3106,7 @@ void Parser::freshFileScope() {
 bool Parser::listedFunction(const Declared &d) {
     if (d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) {
         std::vector<const Type *> ps(d.type->params());
-        declareFunction(d.name, d.type->returns(), ps, d.type->isVariadicFn(), false, d.pos);
+        declareFunction(d.name, d.type->returns(), ps, d.type->isVariadicFn(), false, d.pos, !d.type->isUnprototyped());
         return true;
     }
     if (!peek().is("(") && d.paramsAt == 0) return false;
@@ -3004,6 +3119,7 @@ bool Parser::listedFunction(const Declared &d) {
     bool variadic = false;
     parameterTypes(params, variadic);
     if (resumeAt != 0) at_ = resumeAt;
+    externalFns_.insert(d.name);
     declareFunction(d.name, d.type, params, variadic, false, d.pos, !listWasEmpty_);
     return true;
 }
@@ -3024,6 +3140,13 @@ void Parser::fileScopeList(Program &program, Declared d, const Type *base, Stora
 
         std::vector<GlobalPiece> pieces;
         bool hasInit = false;
+        // **In scope in its own initialiser** (1.17, 6.1.2.1): `struct node head = { &head, 1 };` - a name met for the
+        // first time is known, not yet emitted, before its initialiser is read; the declaration then completes it as
+        // it would an earlier `extern`.
+        if (peek().is("=") && findGlobal(d.name) == nullptr && !(d.type->isArray() && d.type->length() < 0)) {
+            globalIndex_[d.name] = globals_.size();
+            globals_.push_back(GlobalSym{ d.name, d.type, d.objectIsConst(quals.isConst), false, false });
+        }
         if (consume("=")) {
             Init in = parseInitialiser();
             if (d.type->isArray() && d.type->length() < 0)
@@ -3102,7 +3225,14 @@ void Parser::topLevel(Program &program) {
     interruptAllowed_ = true;
     cregisterSpec_ = false;
     cregisterAllowed_ = true;
+    sawInline_ = false;
+    inlineAllowed_ = true;
+    implicitIntAllowed_ = true;
     const Type *base = specifiers(&sc, &quals);
+    implicitIntAllowed_ = false;
+    inlineAllowed_ = false;
+    const bool isInline = sawInline_;
+    if (isInline) inlineOnFunctionOnly(base, sc);
     interruptAllowed_ = false;
     cregisterAllowed_ = false;
     const bool creg = cregisterSpec_;
@@ -3167,8 +3297,9 @@ void Parser::topLevel(Program &program) {
         src_.fail(d.pos, kIsrOnly);
     if (d.type->isFunction() && d.paramsAt == 0 && !peek().is("(")) {
         std::vector<const Type *> ps(d.type->params());
+        externalFns_.insert(d.name);
         declareFunction(d.name, d.type->returns(), ps,
-                        d.type->isVariadicFn(), false, d.pos);
+                        d.type->isVariadicFn(), false, d.pos, !d.type->isUnprototyped());
         if (peek().is("{"))
             src_.fail(d.pos, "'" + d.name + "' cannot be *defined* through a "
                              "typedef - the body has no names for the "
@@ -3227,6 +3358,7 @@ void Parser::topLevel(Program &program) {
                     src_.fail(pscPos, "'register' is the only storage class a "
                                       "parameter may have");
                 Declared pd = declarator(pt, true);
+                functionParameter(pd);
                 if (pd.type->isArray())
                     pd.type = types_.pointerTo(pd.type->pointee());
                 int off;
@@ -3278,6 +3410,7 @@ void Parser::topLevel(Program &program) {
             src_.fail(d.pos, "'" + d.name + "' is declared both an interrupt service routine and the NMI's");
         interruptFns_[d.name] = isr;
     }
+    if (!isInline || sc == StorageExtern) externalFns_.insert(d.name);
     if (consume(";")) {
         declareFunction(d.name, d.type, params, variadic, false, d.pos, !emptyList);
         return;
@@ -3325,9 +3458,14 @@ void Parser::topLevel(Program &program) {
     variadicBody_ = false;
 
     int frame = alignTo(frameSize_, 16);
+    // **An inline definition is this file's own** (1.17, C99 6.7.4/7): `inline int twice(int x) {...}` in a header,
+    // every declaration of it in the file inline and none extern, provides no external definition - 1.15 made it an
+    // ordinary external function, and two files including the header failed to link ("already defined"; Fable 5.2's
+    // review of 2026-12-15). Each file's calls take its own copy, as cl's COMDAT and cpp11's give one function in all.
+    const bool fileOwn = sc == StorageStatic || (isInline && externalFns_.count(d.name) == 0);
     program.functions.push_back(Function(d.name, d.type, std::move(paramSlots),
                                          std::move(body), frame,
-                                         sc == StorageStatic, sretSlot,
+                                         fileOwn, sretSlot,
                                          variadic, regSaveSlot, d.pos,
                                          std::move(fnVars_)));
     program.functions.back().setBlocks(std::move(blocks_));

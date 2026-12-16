@@ -1021,11 +1021,22 @@ bool Preprocessor::inSystemDirectory(int file) const {
 // asks a diagnostic, not a refusal.
 void Preprocessor::defineMacro(const std::string &name, Macro m, int fileIndex, int lineNo, const std::string &line,
                                std::size_t column) {
+    // White space between tokens counts as one; inside a string or character literal every character counts (1.17:
+    // `"a  b"` and `"a b"` are two definitions).
     auto squeezed = [](const std::string &s) {
         std::string r;
         bool space = false;
-        for (char c : s) {
+        char quote = 0;
+        for (std::size_t i = 0; i < s.size(); i++) {
+            const char c = s[i];
+            if (quote != 0) {
+                r += c;
+                if (c == '\\' && i + 1 < s.size()) r += s[++i];
+                else if (c == quote) quote = 0;
+                continue;
+            }
             if (std::isspace(static_cast<unsigned char>(c))) { space = !r.empty(); continue; }
+            if (c == '"' || c == '\'') quote = c;
             if (space) r += ' ';
             space = false;
             r += c;
@@ -1033,6 +1044,15 @@ void Preprocessor::defineMacro(const std::string &name, Macro m, int fileIndex, 
         return r;
     };
     auto it = macros_.find(name);
+    // **Against a -D or the compiler's own** (1.17): `-DX=1` and then `#define X 2` in the program was taken without a
+    // word (C90 6.8.3 asks a diagnostic; cl gives C4005). The library's headers are not told of it.
+    if (it != macros_.end() && it->second.line == 0 && !inSystemDirectory(fileIndex)) {
+        const Macro &o = it->second;
+        if (!(o.functionLike == m.functionLike && o.variadic == m.variadic && o.params == m.params &&
+              squeezed(o.body) == squeezed(m.body)))
+            warn(fileIndex, lineNo, line, column, "'" + name + "' is a macro already, defined differently by the compiler "
+                 "or the command line - C90 6.8.3 asks for one definition; this later one is taken");
+    }
     if (it != macros_.end() && it->second.line != 0) {
         const Macro &o = it->second;
         const bool same = o.functionLike == m.functionLike && o.variadic == m.variadic && o.params == m.params &&

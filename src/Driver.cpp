@@ -119,7 +119,23 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 }
 
 // **1.1 is the first version this compiler has had a number for**, numbered with the group rather than on its own - see CLAUDE.md.
-const char *cc1Version() { return "1.15"; }
+// 1.17 (2026-12-15, Fable 5.2's review of the three compilers): an old-style definition's char, short and float
+// parameters are converted to their declared types on entry (6.7.1); `()` gives no parameter information in every
+// function type - pointers, typedefs, members - not only in a function's own declaration; a parameter declared as a
+// function is a pointer to one; `&*pf` is pf and `& &f` is refused; a static object is in scope in its own
+// initialiser; an address made of an integer constant plus or minus an integer constant initialises a static
+// pointer; a non-static inline definition is the file's own, and inline is refused on anything but a function; a
+// macro defined again against a -D is said, and white space inside a string counts; on Windows a static function
+// is no longer public (MASM's PROC is, unless OPTION PROC:PRIVATE).
+// 1.18 (2026-12-16, the user: "Yes, as TI"): C90's implicit int is taken with a warning - a declaration with a storage
+// class or a qualifier and no type (`static x = 3;`), and at file scope one with no specifier at all (`f(a) { ... }`),
+// is int - as TI's cl6x 8.2.2, 8.3.13 and 8.5.0 LTS take it ("explicit type is missing"); 1.17 refused it.
+// 1.19 (2026-12-16, the full-scale audit's wrong code, the user: "Yes, fix the four"): on the C6747 a long long or
+// double assigned to an element whose address is worked out with a double or a long long keeps its high word - the
+// assignment saved A4 alone while the address was made, so `da[gd > 1.0 ? 1 : 0] = 2.5` stored 1e+19 (and `+=`, an
+// assignment too); and a C name that is also a register's (a4, B3, b15, A0) is written ||B3||, TI's escape, where
+// asm6x had read the register - `int B3(int)` returned its argument. cases\review18.c.
+const char *cc1Version() { return "1.19"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
