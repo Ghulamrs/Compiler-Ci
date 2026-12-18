@@ -45,7 +45,10 @@
       <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;CC1_INCLUDE_DIR="$([System.String]::Copy('$(ProjectDir)..\lib').Replace('\','/'))";%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
     </ClCompile>
-    <Link><SubSystem>Console</SubSystem></Link>
+    <!-- 256 MB of stack reserved (1.20, the full-scale audit's C6): the parser bounds the program's nesting at 2048
+         levels, and the tree walkers follow a long chain of one operator - a sum of 200,000 terms needs about 100 MB - as
+         deep as it is. Reserved address space only: the stack takes memory as it grows. -->
+    <Link><SubSystem>Console</SubSystem><StackReserveSize>268435456</StackReserveSize></Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>

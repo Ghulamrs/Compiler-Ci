@@ -208,6 +208,7 @@ std::vector<Token> Lexer::tokenize() {
             Token t;
             t.text = s.substr(start, i - start);
             if (t.text == "__inline" || t.text == "__inline__") t.text = "inline";      // TI's, GCC's and Microsoft's spellings
+            if (t.text == "__restrict__") t.text = "__restrict";                        // GCC's (1.20)
             t.kind = isKeyword(t.text) ? TokenKind::Keyword : TokenKind::Ident;
             t.pos = start;
             out.push_back(std::move(t));

@@ -2,9 +2,14 @@
 #include "Source.h"
 
 #include <climits>
+#include <cmath>
 #include <cstring>
 
 static int alignTo(int n, int a) { return (n + a - 1) / a * a; }
+
+// The slot a struct value is kept in when a member is read from it (1.21, C12).
+static const char *const kRvalueStruct = "$member";
+static bool isLvalue(const Expr &e);
 
 const Token &Parser::peekAt(std::size_t n) const {
     std::size_t i = at_ + n;
@@ -15,6 +20,20 @@ bool Parser::consume(const char *s) {
     if (!peek().is(s)) return false;
     at_++;
     return true;
+}
+
+// `__restrict` (and `__restrict__`, which the lexer spells so) is the qualifier wherever it stands after a '*'.
+// `restrict` is a name to C90, which a program may use, so it is the qualifier only where a name could not end the
+// declarator: before another name, a '*', a '(' or a qualifier - `short *restrict d`, `int *restrict *pp` - and,
+// where the declarator may have no name (a parameter, a cast), before ')' or ',' as well - `f(short *restrict)`.
+bool Parser::consumeRestrict(bool nameOptional) {
+    if (consume("__restrict")) return true;
+    if (!peek().is("restrict")) return false;
+    const Token &next = peekAt(1);
+    const bool qualifier = next.kind == TokenKind::Ident || next.is("*") || next.is("(") || next.is("const") ||
+                           next.is("volatile") || (nameOptional && (next.is(")") || next.is(",")));
+    if (qualifier) at_++;
+    return qualifier;
 }
 
 void Parser::expect(const char *s) {
@@ -75,6 +94,46 @@ bool Parser::atDeclarationStart() const {
         || peek().is("register") || peek().is("auto") || peek().is("typedef") || peek().is("inline");
 }
 
+Parser::Nesting::Nesting(Parser *pp, std::size_t pos, const char *what) : p(pp) {
+    if (++p->nesting_ <= kMaxNesting) return;
+    p->nesting_--;
+    p->src_.fail(pos, std::string("this ") + what + " is nested more than " + std::to_string(kMaxNesting) +
+                      " levels deep - parentheses, operators, blocks, statements, initialisers and declarators "
+                      "counted together - and the compiler, which follows the program's nesting with its own, "
+                      "stops here rather than run out of stack");
+}
+
+void Parser::link(std::size_t pos, int n) {
+    chain_ += n;
+    if (chain_ <= kMaxChain) return;
+    src_.fail(pos, "this expression is a chain of more than " + std::to_string(kMaxChain) + " operators - binary "
+                   "operators, commas, and subscripts, calls and member accesses counted twice - and the compiler, "
+                   "which follows a chain down as deep as it is long, stops here rather than run out of stack: "
+                   "split the expression over several statements");
+}
+
+// The type a tag names here (C90 6.1.2.1, 6.5.2.3). At file scope the TypeTable's, as always. In a block, the
+// innermost block's tag of that name; a declaration (`{` or `;` after the tag) makes a new one in this block
+// unless this block has the tag already. No block's tag in sight: the file's, if the file has one - and if it has
+// none, the use itself declares the tag in this block (6.5.2.3), incomplete, for a later `struct t { ... }` here to
+// complete: `struct t *p; struct t { int a; } v; p = &v;` is one type, and so are two structs of a block that
+// point at each other. (As first written, 1.20 made the file a tag for the use and the block another for the
+// definition - "the left of '=' is 'struct t *' and this is 'struct t *'" - which the review of WP2.1 found.)
+Type *Parser::tagType(Kind kind, const std::string &tag, bool declaresHere) {
+    if (tagStarts_.empty()) return types_.structType(kind, tag);
+    const std::size_t from = tagStarts_.back();
+    for (std::size_t i = blockTags_.size(); i-- > 0;)
+        if (blockTags_[i].kind == kind && blockTags_[i].tag == tag) {
+            if (!declaresHere || i >= from) return blockTags_[i].type;
+            break;
+        }
+    if (!declaresHere)
+        if (Type *file = types_.findStruct(kind, tag)) return file;
+    Type *t = types_.freshStruct(kind, tag);
+    blockTags_.push_back(BlockTag{ kind, tag, t });
+    return t;
+}
+
 const Type *Parser::structOrUnionSpecifier(Kind kind) {
     const char *what = kind == Kind::Struct ? "struct" : "union";
     std::size_t pos = peek().pos;
@@ -82,17 +141,30 @@ const Type *Parser::structOrUnionSpecifier(Kind kind) {
     std::string tag;
     if (peek().kind == TokenKind::Ident) { tag = peek().text; at_++; }
 
+    // `struct s { ... }` and `struct s;` declare the tag in this scope; any other use names the one in sight
+    const bool declaresHere = peek().is("{") || peek().is(";");
     Type *type = tag.empty() ? types_.anonymousStruct(kind)
-                             : types_.structType(kind, tag);
+                             : tagType(kind, tag, declaresHere);
 
     if (!peek().is("{")) {
         if (tag.empty()) src_.fail(pos, std::string(what) + " needs a tag or a body");
         return type;
     }
+    Nesting nest(this, peek().pos, (std::string(what) + " body").c_str());
     at_++;
 
     if (type->isComplete())
         src_.fail(pos, std::string(what) + " " + tag + " is defined twice");
+
+    // C90 6.5.2.1: the members of one struct or union have names of their own (1.20, C15 C) - 1.19 took a second
+    // member of a name without a word, and a use of it reached the first. cl6x: "has already been declared".
+    auto memberAgain = [&](const std::vector<Member> &ms, const Declared &d) {
+        if (d.name.empty()) return;
+        for (const Member &m : ms)
+            if (m.name == d.name)
+                src_.fail(d.pos, "member '" + d.name + "' is declared twice in " + what +
+                                 (tag.empty() ? std::string() : " " + tag));
+    };
 
     std::vector<Member> members;
     int widest = 1;
@@ -210,6 +282,7 @@ const Type *Parser::structOrUnionSpecifier(Kind kind) {
                     bitOff = bitCursor % unitBits;
                     bitCursor += w;
                 }
+                memberAgain(members, d);
                 members.push_back(Member{ d.name, d.type, static_cast<int>(at),
                                           static_cast<int>(w),
                                           static_cast<int>(bitOff) });
@@ -226,6 +299,7 @@ const Type *Parser::structOrUnionSpecifier(Kind kind) {
                 ? msUnitStart + msUnitBits : bitCursor;
             long long byteCursor = ((bitCursor > openEnd ? bitCursor : openEnd) + 7) / 8;
             long long at = (kind == Kind::Union) ? 0 : alignTo(byteCursor, a);
+            memberAgain(members, d);
             members.push_back(Member{ d.name, d.type, static_cast<int>(at) });
             members.back().enumType = enumOf(d.type, base, baseEnum);
             long long endBits = (at + d.type->size(target_)) * 8;
@@ -437,11 +511,13 @@ Parser::Declared Parser::declarator(const Type *base, bool nameOptional,
         for (;;) {
             if (consume("const"))    { pointerConst = true; continue; }
             if (consume("volatile")) continue;
+            if (consumeRestrict(nameOptional)) continue;
             break;
         }
     }
 
     if (peek().is("(")) {
+        Nesting nest(this, peek().pos, "declarator");
         std::size_t open = at_;
         at_++;
         bool wrapsAPointer = peek().is("*");
@@ -1207,6 +1283,8 @@ ExprPtr Parser::primary(Program *program) {
             }
             // a copy: an implicit declaration among the arguments may move functions_
             const Signature sig = lookupFunction(name, pos);
+            refuseInterruptCall(name, pos);
+            namedCalls_.push_back(std::make_pair(name, pos));
             return finishCall(name, nullptr, sig.returns, sig.params,
                               sig.variadic, pos, (sig.implicit || sig.unprototyped) && !sig.variadic);
         }
@@ -1238,7 +1316,9 @@ ExprPtr Parser::primary(Program *program) {
 Parser::Init Parser::parseInitialiser() {
     Init in;
     in.pos = peek().pos;
-    if (consume("{")) {
+    if (peek().is("{")) {
+        Nesting nest(this, in.pos, "initialiser");
+        at_++;
         in.isList = true;
         if (peek().is("}"))
             src_.fail(in.pos, "an initialiser list needs at least one value");
@@ -1250,6 +1330,7 @@ Parser::Init Parser::parseInitialiser() {
         }
         return in;
     }
+    FreshChain fresh(this);
     in.value = assign();
     return in;
 }
@@ -1950,13 +2031,35 @@ ExprPtr Parser::finishCall(const std::string &name, ExprPtr callee,
     return n;
 }
 
-ExprPtr Parser::postfix() {
-    ExprPtr n = primary(current_);
+// The function an expression names where it is called: `(f)`, `(*f)`, `(&f)`, `(**f)` are f (1.21, C23). Empty for
+// anything else - a pointer held in an object is not known here.
+static std::string calledFunction(const Expr &e) {
+    const Expr *at = &e;
     for (;;) {
+        const Unary *u = dynamic_cast<const Unary *>(at);
+        if (u == nullptr || (u->op() != '*' && u->op() != '&')) break;
+        at = &u->operand();
+    }
+    if (const Var *v = dynamic_cast<const Var *>(at))
+        if (!v->isLocal() && v->type() != nullptr && v->type()->isFunction()) return v->name();
+    return std::string();
+}
+
+ExprPtr Parser::postfix() {
+    const std::size_t start = peek().pos;
+    ExprPtr n = primary(current_);
+    for (bool first = true;; first = false) {
         std::size_t pos = peek().pos;
+        if (!first) link(pos, 2);  // the postfix operator just read
 
         if (peek().is("(") && n->type()->isFunctionPointer()) {
             at_++;
+            // `(tick)();`, `(*tick)();`, `(&tick)();` call tick as `tick();` does (1.21, C23, after the review)
+            const std::string direct = calledFunction(*n);
+            if (!direct.empty()) {
+                refuseInterruptCall(direct, start);
+                namedCalls_.push_back(std::make_pair(direct, start));
+            }
             const Type *fn = n->type()->pointee();
             std::string called = n->type()->describe();
             n = finishCall(called, std::move(n), fn->returns(), fn->params(),
@@ -1980,6 +2083,7 @@ ExprPtr Parser::postfix() {
 
         if (peek().is("->")) {
             at_++;
+            n = decay(std::move(n));    // an array is a pointer to its first element here too (1.21, C7)
             if (!n->type()->isPointer() || !n->type()->pointee()->isStructOrUnion())
                 src_.fail(pos, "'->' needs a pointer to a struct or union, not '" +
                                n->type()->describe() + "'");
@@ -2010,6 +2114,27 @@ ExprPtr Parser::postfix() {
                 src_.fail(pos, "'.' needs a struct or union, not '" +
                                n->type()->describe() + "'");
             const Type *obj = n->type();
+            // **A struct that an assignment, a comma or a '?:' gives is a value with no address** (1.21, C12:
+            // `(t = mk(3)).x` was "codegen: this has no address", with no line): it is kept in a slot of the
+            // frame, and the member read from there - `*($member = (t = mk(3)), &$member)` - as a call's result
+            // is read from its own slot. What is read is a value still: isLvalue says so.
+            if (dynamic_cast<const Assign *>(n.get()) != nullptr || dynamic_cast<const Comma *>(n.get()) != nullptr ||
+                dynamic_cast<const Conditional *>(n.get()) != nullptr) {
+                const int slot = allocateFrameSlot(obj);
+                ExprPtr keep(Var::local(kRvalueStruct, slot));
+                keep->setType(obj);
+                ExprPtr save(new Assign(std::move(keep), std::move(n)));
+                save->setType(obj);
+                ExprPtr again(Var::local(kRvalueStruct, slot));
+                again->setType(obj);
+                ExprPtr at(new Unary('&', std::move(again)));
+                at->setType(types_.pointerTo(obj));
+                ExprPtr both(new Comma(std::move(save), std::move(at)));
+                both->setType(types_.pointerTo(obj));
+                ExprPtr held(new Unary('*', std::move(both)));
+                held->setType(obj);
+                n = std::move(held);
+            }
             std::string name = expectIdent("a member name");
             const Member *m = obj->findMember(name);
             if (!m) src_.fail(pos, "'" + obj->describe() + "' has no member '" + name + "'");
@@ -2024,7 +2149,19 @@ ExprPtr Parser::postfix() {
     }
 }
 
+// A prefix operator is one level of nesting (1.20): `- - - ... a` recurses here, once per operator.
 ExprPtr Parser::unary() {
+    const Token &t = peek();
+    static const char *const kPrefix[] = { "+", "-", "++", "--", "~", "!", "&", "*", "sizeof" };
+    for (const char *op : kPrefix)
+        if (t.is(op)) {
+            Nesting nest(this, t.pos, "operator");
+            return unaryOperator();
+        }
+    return postfix();
+}
+
+ExprPtr Parser::unaryOperator() {
     std::size_t pos = peek().pos;
 
     if (consume("+")) return decay(castExpr());
@@ -2083,6 +2220,14 @@ ExprPtr Parser::unary() {
         if (dynamic_cast<const Call *>(v.get()) != nullptr)
             src_.fail(pos, "a call is not an lvalue, and its address cannot be "
                            "taken - assign it to something first");
+        // an assignment, a comma and a struct value's member are values too (C90 6.3.16, 6.3.17; 1.21, C12)
+        if (dynamic_cast<const Assign *>(v.get()) != nullptr || dynamic_cast<const Comma *>(v.get()) != nullptr)
+            src_.fail(pos, "an assignment or a comma is not an lvalue in C, and its address cannot be taken - "
+                           "take the address of what it assigns or names");
+        if (const MemberAccess *m = dynamic_cast<const MemberAccess *>(v.get()))
+            if (!isLvalue(*m))
+                src_.fail(pos, "'" + m->name() + "' is a member of a struct value - a call's result, an "
+                               "assignment's or a comma's - which has no address; keep the struct in a variable first");
         // &f, f a function: a function's name already stands for its address here (primary() gives &f), and C
         // makes &f that same pointer - 1.15 took the address again, 'void (*)(void) *', and refused example(&f).
         // `&*pf` (1.17): `*pf` is a function designator, and & of it is pf's value again - 1.16 did it for a name only,
@@ -2149,6 +2294,7 @@ ExprPtr Parser::castExpr() {
         std::size_t save = at_;
         at_++;
         if (atTypeName()) {
+            Nesting nest(this, tokens_[save].pos, "cast");
             StorageClass sc;
             const Type *to = specifiers(&sc);
             to = declarator(to, true).type;
@@ -2166,6 +2312,7 @@ ExprPtr Parser::mul() {
     ExprPtr n = castExpr();
     for (;;) {
         std::size_t pos = peek().pos;
+        if (peek().is("*") || peek().is("/") || peek().is("%")) link(pos);
         if (consume("*"))      n = arithmetic(BinOp::Mul, std::move(n), castExpr(), pos);
         else if (consume("/")) n = arithmetic(BinOp::Div, std::move(n), castExpr(), pos);
         else if (consume("%")) n = arithmetic(BinOp::Mod, std::move(n), castExpr(), pos);
@@ -2177,6 +2324,7 @@ ExprPtr Parser::add() {
     ExprPtr n = mul();
     for (;;) {
         std::size_t pos = peek().pos;
+        if (peek().is("+") || peek().is("-")) link(pos);
         if (consume("+"))      n = arithmetic(BinOp::Add, std::move(n), mul(), pos);
         else if (consume("-")) n = arithmetic(BinOp::Sub, std::move(n), mul(), pos);
         else return n;
@@ -2191,6 +2339,7 @@ ExprPtr Parser::shift() {
         else if (consume(">>")) op = BinOp::Shr;
         else return n;
 
+        link(peek().pos);
         n = shiftOf(op, std::move(n), add());
     }
 }
@@ -2198,6 +2347,7 @@ ExprPtr Parser::shift() {
 ExprPtr Parser::relational() {
     ExprPtr n = shift();
     for (;;) {
+        if (peek().is("<") || peek().is("<=") || peek().is(">") || peek().is(">=")) link(peek().pos);
         if (consume("<"))       n = comparison(BinOp::Lt, std::move(n), shift());
         else if (consume("<=")) n = comparison(BinOp::Le, std::move(n), shift());
         else if (consume(">"))  n = comparison(BinOp::Gt, std::move(n), shift());
@@ -2209,6 +2359,7 @@ ExprPtr Parser::relational() {
 ExprPtr Parser::equality() {
     ExprPtr n = relational();
     for (;;) {
+        if (peek().is("==") || peek().is("!=")) link(peek().pos);
         if (consume("=="))      n = comparison(BinOp::Eq, std::move(n), relational());
         else if (consume("!=")) n = comparison(BinOp::Ne, std::move(n), relational());
         else return n;
@@ -2219,6 +2370,7 @@ ExprPtr Parser::bitAnd() {
     ExprPtr n = equality();
     while (peek().is("&")) {
         std::size_t pos = peek().pos; at_++;
+        link(pos);
         n = arithmetic(BinOp::BitAnd, std::move(n), equality(), pos);
     }
     return n;
@@ -2228,6 +2380,7 @@ ExprPtr Parser::bitXor() {
     ExprPtr n = bitAnd();
     while (peek().is("^")) {
         std::size_t pos = peek().pos; at_++;
+        link(pos);
         n = arithmetic(BinOp::BitXor, std::move(n), bitAnd(), pos);
     }
     return n;
@@ -2237,6 +2390,7 @@ ExprPtr Parser::bitOr() {
     ExprPtr n = bitXor();
     while (peek().is("|")) {
         std::size_t pos = peek().pos; at_++;
+        link(pos);
         n = arithmetic(BinOp::BitOr, std::move(n), bitXor(), pos);
     }
     return n;
@@ -2247,6 +2401,7 @@ ExprPtr Parser::logicalAnd() {
     while (peek().is("&&")) {
         std::size_t pos = peek().pos;
         at_++;
+        link(pos);
         ExprPtr r = decay(bitOr());
         n = decay(std::move(n));
         requireScalar(*n, pos, "'&&'");
@@ -2263,6 +2418,7 @@ ExprPtr Parser::logicalOr() {
     while (peek().is("||")) {
         std::size_t pos = peek().pos;
         at_++;
+        link(pos);
         ExprPtr r = decay(logicalAnd());
         n = decay(std::move(n));
         requireScalar(*n, pos, "'||'");
@@ -2274,9 +2430,21 @@ ExprPtr Parser::logicalOr() {
     return n;
 }
 
+// A struct that is a value - a call's result, or one kept in a slot by postfix() (1.21, C12) - and its members.
+static bool isValueStruct(const Expr &e) {
+    if (dynamic_cast<const Call *>(&e)) return true;
+    if (const MemberAccess *m = dynamic_cast<const MemberAccess *>(&e)) return isValueStruct(m->object());
+    if (const Unary *u = dynamic_cast<const Unary *>(&e))
+        if (u->op() == '*')
+            if (const Comma *c = dynamic_cast<const Comma *>(&u->operand()))
+                if (const Unary *a = dynamic_cast<const Unary *>(&c->right()))
+                    if (const Var *v = dynamic_cast<const Var *>(&a->operand())) return v->name() == kRvalueStruct;
+    return false;
+}
+
 static bool isLvalue(const Expr &e) {
     if (dynamic_cast<const Var *>(&e)) return true;
-    if (dynamic_cast<const MemberAccess *>(&e)) return true;
+    if (const MemberAccess *m = dynamic_cast<const MemberAccess *>(&e)) return !isValueStruct(m->object());
     if (const Unary *u = dynamic_cast<const Unary *>(&e)) return u->op() == '*';
     return false;
 }
@@ -2435,10 +2603,37 @@ ExprPtr Parser::incDec(ExprPtr target, bool increment, bool prefix, std::size_t 
     if (!t->isScalar())
         src_.fail(pos, std::string(what) + " needs a number or a pointer, not '" +
                        t->describe() + "'");
+    // **Postfix on a bit-field** (1.21, C9): it has no address for Postfix to step, so the field is read into a slot
+    // of the frame, written back one more or less, and the slot is the value - `($postfix = f.a, f.a = $postfix + 1,
+    // $postfix)`. The field is named twice, so it has to be reached without an effect, as a compound assignment's.
     if (const MemberAccess *m = dynamic_cast<const MemberAccess *>(target.get()))
-        if (m->isBitField())
-            src_.fail(pos, "postfix '++' and '--' on a bit-field are not supported "
-                           "yet - the prefix form works, and so does 'f.a = f.a + 1'");
+        if (m->isBitField()) {
+            ExprPtr read = clonePure(*target);
+            if (!read)
+                src_.fail(pos, "'" + m->name() + "' is a bit-field, so it has no address to take - and the "
+                               "object it is reached through has an effect that cannot happen twice; give that "
+                               "object a name first");
+            const int slot = allocateFrameSlot(t);
+            const std::string hidden = "$postfix";
+            ExprPtr keep(Var::local(hidden, slot));
+            keep->setType(t);
+            ExprPtr save(new Assign(std::move(keep), std::move(read)));
+            save->setType(t);
+            ExprPtr old(Var::local(hidden, slot));
+            old->setType(t);
+            ExprPtr one(new Num(1LL));
+            one->setType(types_.intType());
+            ExprPtr next = arithmetic(increment ? BinOp::Add : BinOp::Sub, std::move(old), std::move(one), pos);
+            ExprPtr store(new Assign(std::move(target), convert(std::move(next), t)));
+            store->setType(t);
+            ExprPtr value(Var::local(hidden, slot));
+            value->setType(t);
+            ExprPtr tail(new Comma(std::move(store), std::move(value)));
+            tail->setType(t);
+            ExprPtr n(new Comma(std::move(save), std::move(tail)));
+            n->setType(t);
+            return n;
+        }
     if (t->isPointer() && !t->pointee()->isComplete())
         src_.fail(pos, std::string(what) + " is '" + t->describe() +
                        "', and there is no size to step by");
@@ -2454,6 +2649,7 @@ ExprPtr Parser::conditional() {
     if (!peek().is("?")) return cond;
 
     std::size_t pos = peek().pos;
+    Nesting nest(this, pos, "'?:'");
     at_++;
     cond = decay(std::move(cond));
     requireScalar(*cond, pos, "the condition of '?:'");
@@ -2488,7 +2684,10 @@ ExprPtr Parser::conditional() {
     return n;
 }
 
+// Every expression inside another - in parentheses, an argument, a subscript, the right of '=' - comes through
+// here, so one level of nesting is counted here for each (1.20).
 ExprPtr Parser::assign() {
+    Nesting nest(this, peek().pos, "expression");
     ExprPtr n = conditional();
 
     static const struct { const char *tok; BinOp op; } kCompound[] = {
@@ -2537,6 +2736,7 @@ ExprPtr Parser::assign() {
 ExprPtr Parser::expr() {
     ExprPtr n = assign();
     while (consume(",")) {
+        link(peek().pos);
         ExprPtr right = decay(assign());
         const Type *t = right->type();
         ExprPtr c(new Comma(std::move(n), std::move(right)));
@@ -2743,6 +2943,7 @@ StmtPtr Parser::forStatement() {
 
 long long Parser::constantExpression(const char *what) {
     std::size_t pos = peek().pos;
+    FreshChain fresh(this);
     ExprPtr e = decay(conditional());
     long long v;
     if (!fold(*e, &v, pos))
@@ -2760,6 +2961,23 @@ bool Parser::fold(const Expr &e, long long *out, std::size_t pos) const {
 
     if (const Cast *c = dynamic_cast<const Cast *>(&e)) {
         long long v;
+        // **A floating constant cast to an integer type** (1.20, C11; C90 6.4): `(int)3.9` is 3 in an array length,
+        // an enumerator, a case label or a static initialiser, as cl and cpp11 take it. Truncated toward zero; a
+        // value the type cannot hold is no constant (6.2.1.3 leaves it undefined).
+        if (e.type()->isInteger() && c->value().type()->isFloating()) {
+            long double d;
+            if (!foldDouble(c->value(), target_, &d)) return false;
+            d = d < 0 ? -std::floor(-d) : std::floor(d);
+            if (!e.type()->isSigned(target_) && d >= 0) {
+                if (!(d < 18446744073709551616.0L)) return false;
+                v = static_cast<long long>(static_cast<unsigned long long>(d));
+            } else {
+                if (!(d >= -9223372036854775808.0L && d < 9223372036854775808.0L)) return false;
+                v = static_cast<long long>(d);
+            }
+            *out = narrowTo(v, e.type());
+            return true;
+        }
         if (!fold(c->value(), &v, pos)) return false;
         if (!e.type()->isInteger()) return false;
         *out = narrowTo(v, e.type());
@@ -2867,7 +3085,7 @@ StmtPtr Parser::switchStatement() {
                               std::move(ctx.cases), ctx.deflt));
 }
 
-StmtPtr Parser::caseLabel() {
+Parser::PendingLabel Parser::caseLabel(const std::vector<PendingLabel> &run) {
     std::size_t pos = peek().pos;
     bool isDefault = consume("default");
     if (!isDefault) expect("case");
@@ -2880,11 +3098,17 @@ StmtPtr Parser::caseLabel() {
     if (isDefault) {
         if (switches_.back().deflt)
             src_.fail(pos, "a switch has only one 'default'");
+        for (const PendingLabel &l : run)
+            if (l.isCase && l.isDefault)
+                src_.fail(pos, "a switch has only one 'default'");
     } else {
         value = narrowTo(constantExpression("a case value"),
                          switches_.back().governing);
         for (const Case *c : switches_.back().cases)
             if (c->value() == value)
+                src_.fail(pos, "duplicate case value " + std::to_string(value));
+        for (const PendingLabel &l : run)
+            if (l.isCase && !l.isDefault && l.value == value)
                 src_.fail(pos, "duplicate case value " + std::to_string(value));
     }
     expect(":");
@@ -2895,17 +3119,15 @@ StmtPtr Parser::caseLabel() {
     if (peek().is("}"))
         src_.fail(peek().pos, "a label must be followed by a statement");
 
-    StmtPtr body = statement();
-
-    Case *node = new Case(value, isDefault, caseIds_++, std::move(body));
-    StmtPtr owned(node);
-    SwitchCtx &sw = switches_.back();
-    if (isDefault) sw.deflt = node;
-    else sw.cases.push_back(node);
-    return owned;
+    PendingLabel l;
+    l.isCase = true;
+    l.isDefault = isDefault;
+    l.value = value;
+    l.pos = pos;
+    return l;
 }
 
-StmtPtr Parser::gotoLabel() {
+Parser::PendingLabel Parser::gotoLabel() {
     std::size_t pos = peek().pos;
     std::string name = expectIdent("a label");
     expect(":");
@@ -2921,7 +3143,10 @@ StmtPtr Parser::gotoLabel() {
     if (peek().is("}"))
         src_.fail(peek().pos, "a label must be followed by a statement");
 
-    return StmtPtr(new Label(std::move(name), statement()));
+    PendingLabel l;
+    l.name = std::move(name);
+    l.pos = pos;
+    return l;
 }
 
 void Parser::resolveGotos() {
@@ -2938,8 +3163,10 @@ void Parser::resolveGotos() {
 
 StmtPtr Parser::block() {
     std::size_t pos = peek().pos;
+    Nesting nest(this, pos, "block");
     expect("{");
     enterScope();
+    tagStarts_.push_back(blockTags_.size());
     bool isBody = atFunctionBody_;
     atFunctionBody_ = false;
     int scope = isBody ? 0 : enterBlock();
@@ -2953,6 +3180,8 @@ StmtPtr Parser::block() {
     const std::size_t endPos = peek().pos;
     expect("}");
     if (!isBody) leaveBlock();
+    blockTags_.resize(tagStarts_.back());
+    tagStarts_.pop_back();
     leaveScope();
     Block *b = new Block(std::move(body));
     b->setScope(scope);
@@ -2964,8 +3193,37 @@ StmtPtr Parser::block() {
 
 StmtPtr Parser::statement() {
     std::size_t pos = peek().pos;
+    Nesting nest(this, pos, "statement");
+    FreshChain fresh(this);
+
+    // the labels before the statement, read in a loop (see PendingLabel)
+    std::vector<PendingLabel> run;
+    for (;;) {
+        if (peek().is("case") || peek().is("default")) run.push_back(caseLabel(run));
+        else if (peek().kind == TokenKind::Ident && peekAt(1).is(":")) run.push_back(gotoLabel());
+        else break;
+        if (run.size() > static_cast<std::size_t>(kMaxChain))
+            src_.fail(run.back().pos, "this statement has more than " + std::to_string(kMaxChain) + " labels before "
+                                      "it, and the compiler, which follows them down one inside another, stops here "
+                                      "rather than run out of stack");
+    }
+
+    const std::size_t bodyPos = peek().pos;
     StmtPtr s = statementBody();
-    if (s) s->setPos(pos);
+    if (s) s->setPos(bodyPos);
+    for (std::size_t i = run.size(); i-- > 0;) {
+        PendingLabel &l = run[i];
+        if (l.isCase) {
+            Case *node = new Case(l.value, l.isDefault, caseIds_++, std::move(s));
+            s.reset(node);
+            SwitchCtx &sw = switches_.back();
+            if (l.isDefault) sw.deflt = node;
+            else sw.cases.push_back(node);
+        } else {
+            s.reset(new Label(std::move(l.name), std::move(s)));
+        }
+        s->setPos(l.pos);
+    }
     return s;
 }
 
@@ -3053,8 +3311,6 @@ StmtPtr Parser::statementBody() {
     }
 
     if (peek().is("switch")) return switchStatement();
-    if (peek().is("case") || peek().is("default")) return caseLabel();
-
     if (consume("goto")) {
         std::size_t pos = peek().pos;
         std::string name = expectIdent("a label to jump to");
@@ -3062,8 +3318,6 @@ StmtPtr Parser::statementBody() {
         gotos_.push_back(LabelDef{ name, pos });
         return StmtPtr(new Goto(std::move(name)));
     }
-
-    if (peek().kind == TokenKind::Ident && peekAt(1).is(":")) return gotoLabel();
 
     if (consume("break")) {
         if (loopDepth_ == 0 && switchDepth_ == 0)
@@ -3096,6 +3350,8 @@ void Parser::freshFileScope() {
     blockStack_.clear();
     blocks_.push_back(0);
     blockStack_.push_back(0);
+    blockTags_.clear();
+    tagStarts_.clear();
     enterScope();
     frameSize_ = 0;
 }
@@ -3518,14 +3774,29 @@ bool Parser::touchesVolatile(std::size_t from, std::size_t to) const {
     return false;
 }
 
+// **An interrupt function is entered by the hardware, not called** (1.21, C23): its entry saves every register and
+// returns through IRP, so a call of it returns to wherever IRP last pointed - the audit's p13.c built and died at
+// address 0. TI's cl6x take such a call silently. **On the C6747 only**: for Windows the word makes an ordinary
+// function, as the pragma does, and a program that calls one runs (p13.c printed "ticks 2" with 1.19).
+void Parser::refuseInterruptCall(const std::string &name, std::size_t pos) const {
+    if (std::strcmp(target_.name(), "tms6747") != 0) return;
+    if (interruptFns_.count(name) != 0)
+        src_.fail(pos, "'" + name + "' is an interrupt function, and an interrupt function is entered by the hardware, "
+                       "not called - put what both need in an ordinary function and call that from it");
+}
+
 Program Parser::parse() {
     Program program;
     current_ = &program;
     collectVolatileNames();
+    // A file of tables alone is a file (1.20, C15 B): `const int table[3] = {1, 2, 3};` compiles to its data, as
+    // cl, cl6x and cpp11 compile it - 1.19 said "the file defines no functions". An empty file is a warning only.
+    if (peek().kind == TokenKind::End)
+        src_.warn(0, "this file declares nothing - C90 6.7 asks for at least one declaration; it compiles "
+                              "to an object with nothing in it");
     while (peek().kind != TokenKind::End)
         topLevel(program);
-    if (program.functions.empty())
-        src_.fail(0, "the file defines no functions");
+    for (std::size_t k = 0; k < namedCalls_.size(); k++) refuseInterruptCall(namedCalls_[k].first, namedCalls_[k].second);
     program.enums = enumTypes_;
     program.cregisterGets = cregisterGets_;
     program.cregisterSets = cregisterSets_;

@@ -5,6 +5,7 @@
 #include "X86_64Linux.h"
 
 #include <iosfwd>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -54,10 +55,19 @@ private:
     // after its prologue and after its code - CoffSpelling's prologEnd and codeEnd
     bool debug_ = false;
     std::string function_;
+    int frameSize_ = 0;         // the frame the function being written allocated, for its unwind codes
+    std::string unwind_;        // every function's .pdata and .xdata, which the preamble writes
 
     std::string pending_;
 
     std::set<std::string> defined_, exported_, referenced_, unreserved_;
+    // What the whole file decides (1.22, see mangle): the words the text writes as they are, each C name's
+    // spelling once it is settled, and the names defined as `$name` and warned about.
+    std::set<std::string> written_;
+    std::map<std::string, std::string> spelt_;
+    std::set<std::string> renamed_;
+    std::string spelt(const std::string &name);
+    std::string settled(const std::string &text);
 
     // The line entries of the function being written: the last `.LINE` and where it went (one no
     // instruction follows is replaced by the next), and every (file, line) given a run already;

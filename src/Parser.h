@@ -214,10 +214,63 @@ private:
     bool implicitIntAllowed_ = false;   // 1.18: a file-scope declaration with no specifier at all is int (TI warns)
     int interruptSpec_ = 0;
     std::map<std::string, int> interruptFns_;
+    // Every call of a function by its name - `f()`, `(f)()`, `(*f)()`, `(&f)()` - where it was (1.21, C23): on the
+    // C6747 one of an interrupt function is refused, also when the word comes after the call - on the definition, or
+    // by a #pragma INTERRUPT further down.
+    std::vector<std::pair<std::string, std::size_t> > namedCalls_;
+    void refuseInterruptCall(const std::string &name, std::size_t pos) const;
+
+    // **One level of the program's nesting is one level of the parser's** (1.20, the full-scale audit of 2026-12-16,
+    // C6): parentheses, casts, unary operators, '?:' arms, blocks, statements, initialiser braces, struct bodies
+    // and declarators each count one, and past kMaxNesting the file is refused with a message, as cpp11 refuses it,
+    // rather than end in a stack overflow with none. 1.19 died of 1000 nested parentheses or 3000 blocks.
+    static const int kMaxNesting = 2048;
+    int nesting_ = 0;
+    struct Nesting {
+        Parser *p;
+        Nesting(Parser *pp, std::size_t pos, const char *what);
+        ~Nesting() { p->nesting_--; }
+        Nesting(const Nesting &) = delete;
+        Nesting &operator=(const Nesting &) = delete;
+    };
+
+    // **Struct and union tags are scoped with blocks** (1.20, C10; C90 6.1.2.1, 6.5.2.3): `struct s { ... }` or
+    // `struct s;` in a block declares a new tag there, which hides an outer s until the block closes; any other
+    // `struct s` means the one in sight. File-scope tags stay in the TypeTable as before; a block's are here, each
+    // block's from tagStarts_.back() on. 1.19 had one table for the file, and an inner definition was "defined twice".
+    struct BlockTag {
+        Kind kind;
+        std::string tag;
+        Type *type;
+    };
+    std::vector<BlockTag> blockTags_;
+    std::vector<std::size_t> tagStarts_;
+    Type *tagType(Kind kind, const std::string &tag, bool declaresHere);
+
+    // **A chain of operators has a longest length** (1.20, the review of WP2.1): `a + a + ... + a` is read in a
+    // loop, but the tree it makes is as deep as the chain is long, and the walkers after the parser follow it down -
+    // a sum of a million terms ran c90 out of its 256 MB of stack, with no message. Every binary operator, comma and
+    // postfix operator (a postfix one makes up to two nodes, and counts two) of one expression is counted, and past
+    // kMaxChain the file is refused by name. Counted afresh for each statement, initialiser and constant expression
+    // (FreshChain), which are trees of their own.
+    static const int kMaxChain = 250000;
+    int chain_ = 0;
+    void link(std::size_t pos, int n = 1);
+    struct FreshChain {
+        Parser *p;
+        int saved;
+        explicit FreshChain(Parser *pp) : p(pp), saved(pp->chain_) { p->chain_ = 0; }
+        ~FreshChain() { p->chain_ = saved; }
+        FreshChain(const FreshChain &) = delete;
+        FreshChain &operator=(const FreshChain &) = delete;
+    };
 
     const Token &peek() const { return tokens_[at_]; }
     const Token &peekAt(std::size_t n) const;
     bool consume(const char *s);
+    // `restrict`, `__restrict` and `__restrict__` after a declarator's '*' (1.20, C17): C99's and TI's pointer
+    // qualifier, read and dropped - it only promises that two pointers do not alias, and c90 makes no use of that
+    bool consumeRestrict(bool nameOptional);
     void expect(const char *s);
     std::string expectIdent(const char *what);
     long long expectNumber(const char *what);
@@ -345,8 +398,19 @@ private:
     StmtPtr declarationBody();
     StmtPtr forStatement();
     StmtPtr switchStatement();
-    StmtPtr caseLabel();
-    StmtPtr gotoLabel();
+    // **A run of labels is read in a loop** (1.20, the review of WP2.1): `case 1: case 2: ... case 5000: x;` is one
+    // statement with 5000 labels, not 5000 statements nested, so it does not count against kMaxNesting - cl and
+    // cl6x compile it. Each label's head is read into one of these; statement() wraps the statement in them,
+    // innermost first, which is the order the cases were numbered and listed in when each label read the next.
+    struct PendingLabel {
+        bool isCase = false;       // case or default; else an ordinary label
+        bool isDefault = false;
+        long long value = 0;
+        std::string name;
+        std::size_t pos = 0;
+    };
+    PendingLabel caseLabel(const std::vector<PendingLabel> &run);
+    PendingLabel gotoLabel();
     StmtPtr declaration();
     void resolveGotos();
 
@@ -380,6 +444,7 @@ private:
     ExprPtr mul();
     ExprPtr castExpr();
     ExprPtr unary();
+    ExprPtr unaryOperator();
     ExprPtr postfix();
     ExprPtr primary(Program *program);
 

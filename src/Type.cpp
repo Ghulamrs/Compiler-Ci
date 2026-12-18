@@ -101,9 +101,24 @@ Type *TypeTable::structType(Kind kind, const std::string &tag) {
     return t;
 }
 
+Type *TypeTable::findStruct(Kind kind, const std::string &tag) const {
+    for (Type *d : derived_)
+        if (d->kind() == kind && d->tag_ == tag) return d;
+    return nullptr;
+}
+
 Type *TypeTable::anonymousStruct(Kind kind) {
     Type *t = new Type(kind);
     derived_.push_back(t);
+    return t;
+}
+
+// Not in derived_, so that structType never finds it: a block's tag is the parser's to look up (Parser::tagType).
+// Kept in blockScoped_ so that it lives as long as the table, as every other type does.
+Type *TypeTable::freshStruct(Kind kind, const std::string &tag) {
+    Type *t = new Type(kind);
+    t->tag_ = tag;
+    blockScoped_.push_back(t);
     return t;
 }
 

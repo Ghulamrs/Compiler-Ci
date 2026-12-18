@@ -129,6 +129,10 @@ public:
 
     Type *structType(Kind kind, const std::string &tag);
     Type *anonymousStruct(Kind kind);
+    // A new struct or union with this tag, never one met before: a tag declared again in a block (1.20)
+    Type *freshStruct(Kind kind, const std::string &tag);
+    // The file's struct or union of this tag, or null: structType without the making (1.20)
+    Type *findStruct(Kind kind, const std::string &tag) const;
 
     const Type *voidType() const   { return get(Kind::Void); }
     const Type *intType() const    { return get(Kind::Int); }
@@ -138,6 +142,7 @@ public:
 private:
     std::vector<Type> types_;
     std::vector<Type *> derived_;
+    std::vector<Type *> blockScoped_;   // freshStruct's
 };
 
 class Target {

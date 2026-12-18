@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <ostream>
 #include <set>
 #include <string>
@@ -19,75 +20,111 @@ namespace {
     std::exit(1);
 }
 
-bool isReservedInMasm(const std::string &name) {
-    static const char *const kReserved[] = {
-        "ah","al","ax","eax","rax","bh","bl","bx","ebx","rbx",
-        "ch","cl","cx","ecx","rcx","dh","dl","dx","edx","rdx",
-        "si","esi","rsi","di","edi","rdi","bp","ebp","rbp","sp","esp","rsp",
-        "r8","r9","r10","r11","r12","r13","r14","r15",
-        "cs","ds","es","fs","gs","ss","st","flat","eip","rip",
-        "byte","word","dword","qword","tbyte","oword","ptr","offset",
-        "length","lengthof","size","sizeof","type","typedef","this",
-        "near","far","short","proc","endp","segment","ends","assume",
-        "public","extern","externdef","end","align","even","org","dup",
-        "mask","width","low","high","lowword","highword",
-        "and","or","xor","not","mod","shl","shr","eq","ne","lt","le","gt","ge",
-        "if","else","endif","macro","endm","rept","irp","exitm","local",
-        "label","comment","include","includelib","name","group","record",
-        "struc","struct","union","db","dw","dd","dq","dt","page","title",
+// **The words ml64 reserves** (c90 1.22, the mending plan's WP2.4, item C4): the list ml64 itself gave - see
+// MasmReservedWords.inc. Before, 337 of them were listed here, and a C name among the rest - `str`, `code`,
+// `option`, `frame`, `addr`, `echo`, `repeat` - stopped ml64 with "syntax error". The list says which names are
+// given up, which are registers' and which clash with a word the file writes (see spelt). Made once, in the
+// initialiser of a static - cpp11 compiles on threads, and its copy of this is the same.
+std::set<std::string> masmReservedWords() {
+    static const char kWords[] =
+#include "MasmReservedWords.inc"
+        ;
+    std::set<std::string> words;
+    std::string w;
+    for (const char *p = kWords;; ++p) {
+        if (*p == ' ' || *p == 0) { if (!w.empty()) words.insert(w); w.clear(); if (*p == 0) break; }
+        else w += *p;
+    }
+    return words;
+}
 
-        "aaa","aad","aam","aas","adc","add","bound","bsf","bsr","bt","btc",
-        "btr","bts","call","cbw","cdq","clc","cld","cli","cmc","cmp","cmps",
-        "cmpsb","cmpsd","cmpsw","cqo","cwd","cwde","daa","das","dec","div",
-        "enter","esc","hlt","idiv","imul","in","inc","ins","int","into","iret",
-        "ja","jae","jb","jbe","jc","jcxz","je","jg","jge","jl","jle","jmp",
-        "jna","jnb","jnc","jne","jng","jnl","jno","jnp","jns","jnz","jo","jp",
-        "jpe","jpo","js","jz","lahf","lds","lea","leave","les","lock","lods",
-        "lodsb","lodsd","lodsw","loop","loope","loopne","loopnz","loopz",
-        "mov","movs","movsb","movsd","movss","movsw","movsx","movsxd","movzx",
-        "mul","neg","nop","out","outs","pop","popa","popf","push","pusha",
-        "pushf","rcl","rcr","rep","repe","repne","repnz","repz","ret","retf",
-        "retn","rol","ror","sahf","sal","sar","sbb","scas","scasb","scasd",
-        "scasw","seta","setae","setb","setbe","sete","setg","setge","setl",
-        "setle","setna","setne","setnz","setz","sgdt","shld","shrd","sidt",
-        "stc","std","sti","stos","stosb","stosd","stosw","sub","test","wait",
-        "xadd","xchg","xlat","xlatb",
-        "fabs","fadd","fchs","fcos","fdiv","fild","finit","fist","fld","fmul",
-        "fnop","fprem","fptan","frndint","fscale","fsin","fsqrt","fst","fstp",
-        "fsub","ftst","fwait","fxam","fxch",
-        "addpd","addps","addsd","addss","andpd","andps","cvtsd2ss","cvtsi2sd",
-        "cvtss2sd","cvttsd2si","divsd","divss","maxsd","minsd","movapd","movaps",
-        "movd","movq","mulsd","mulss","orpd","orps","pxor","sqrtsd","subsd",
-        "subss","ucomisd","ucomiss","xorpd","xorps",
-        nullptr,
-    };
-    std::string lower;
-    for (char c : name) lower += static_cast<char>(std::tolower(c));
-    for (const char *const *p = kReserved; *p != nullptr; ++p)
-        if (lower == *p) return true;
-    return false;
+const std::set<std::string> &masmReserved() {
+    static const std::set<std::string> words = masmReservedWords();
+    return words;
 }
 
 std::string lowered(const std::string &name) {
     std::string lower;
-    for (char c : name) lower += static_cast<char>(std::tolower(c));
+    for (char c : name) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return lower;
 }
 
-// `div` is written as an instruction too and given up all the same: the instruction is then its
-// bytes - see finishText.
-bool canUnreserve(const std::string &name) {
-    static const char *const kNeverEmitted[] = {
-        "fabs","fadd","fchs","fcos","fdiv","fild","finit","fist","fld","fmul",
-        "fnop","fprem","fptan","frndint","fscale","fsin","fsqrt","fst","fstp",
-        "fsub","ftst","fwait","fxam","fxch",
-        nullptr,
-    };
-    const std::string lower = lowered(name);
-    if (lower == "div" || lower == "dup") return true;      // dup: its fills written out (expandDupFills)
-    for (const char *const *p = kNeverEmitted; *p != nullptr; ++p)
-        if (lower == *p) return true;
-    return false;
+// **A C name is held in the text until the whole file is written** (1.22, corrected after Fable 5.2's review of
+// WP2.4): mangle writes it between these two marks, and finishText, which has every chunk, settles it - see mangle.
+const char kNameOpen = '\x01', kNameClose = '\x02';
+
+// A name that could be a word of the assembler: letters, digits and `_` only. A C++ name (`?f@@YAHH@Z`) and an
+// internal one (`$_L_3`) cannot be, and are written as they are.
+bool plainName(const std::string &name) {
+    if (name.empty() || std::isdigit(static_cast<unsigned char>(name[0]))) return false;
+    for (char c : name)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return false;
+    return true;
+}
+
+// **The words a text writes as they are**, in lower case: every word outside a comment, a string and a held name -
+// the instructions, registers, sizes and directives this file really has, and any symbol written without mangle.
+// A word with a held name inside it (`$LNend$` and the name) is that symbol's, not a word. `.CODE`, `.DATA` and
+// `.DATA?` are words of their own (`code` stays free), but they open the segments _TEXT, _DATA and _BSS.
+void writtenWords(const std::string &text, std::set<std::string> &into) {
+    std::string w;
+    bool held = false, comment = false;
+    char quote = 0;
+    for (std::size_t i = 0; i <= text.size(); i++) {
+        const char c = i < text.size() ? text[i] : '\n';
+        const bool inWord = !comment && quote == 0 && c != '\n' &&
+                            (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$' || c == '?' ||
+                             c == '@' || c == '.' || c == kNameOpen || c == kNameClose);
+        if (inWord) {
+            if (c == kNameOpen || c == kNameClose) held = true;
+            else w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            continue;
+        }
+        if (!w.empty() && !held && !std::isdigit(static_cast<unsigned char>(w[0]))) {
+            into.insert(w);
+            if (w == ".code") into.insert("_text");
+            else if (w == ".data") into.insert("_data");
+            else if (w == ".data?") into.insert("_bss");
+            else if (w == ".const") into.insert("const");
+        }
+        w.clear();
+        held = false;
+        if (c == '\n') { comment = false; quote = 0; }
+        else if (comment) continue;
+        else if (quote != 0) { if (c == quote) quote = 0; }
+        else if (c == ';') comment = true;
+        else if (c == '"' || c == '\'') quote = c;
+    }
+}
+
+// **A word the file writes, that a symbol cannot also be**: one ml64 reserves; `section`, which GRIDE's masm
+// reserves and ml64 does not (the CodeView records' `DW SECTION x`); and `_bss`, the segment `.DATA?` opens. Any other
+// word the file writes - PRIVATE, NOKEYWORD - is one neither assembler minds as a name, and is left as it is.
+bool clashesWithWritten(const std::string &lower) {
+    return masmReserved().count(lower) != 0 || lower == "section" || lower == "_bss";
+}
+
+// **Only a word ml64 knows is given up** (measured after the sweep of the corrected compilers): in
+// `OPTION NOKEYWORD:<...>` a word that is no keyword of ml64's is not ignored - ml64 may give up another word for
+// it: `<push_back>` gives up PUSH, `<mov2>` and `<xxmov>` MOV, `<popq>` POP, `<v_option>` OPTION, `<r10x>` R10, and
+// the file's own `push rax` is then a syntax error (`<amov>`, `<main>`, `<printf>` give up nothing; no rule was
+// found). A listed word gives up itself alone - all of them at once lose a generated file no word. So a name is
+// given up when MasmReservedWords.inc lists it, and `section`, GRIDE's masm's word, which gives up nothing in
+// ml64 (each listed word was tried after it); any other name is written as it is and left out of the OPTION line.
+bool givenUpByName(const std::string &lower) {
+    return masmReserved().count(lower) != 0 || lower == "section";
+}
+
+// **A C name that is one of the registers xmm0-xmm15 is refused** (1.22, the mending plan's question Q3, as the
+// user decided it): those sixteen are the registers compiled Windows code carries floating-point values in, which
+// c90 writes. Every other register's name - `k1`, `ymm2`, `zmm31`, `cr0`, `xmm16`, and the general registers'
+// `si`, `cl`, `sp` - is a name like any other word: neither back end writes those registers, and given up with
+// OPTION NOKEYWORD, both ml64 and GRIDE's masm take them as names (measured in the review of WP2.4).
+bool isRefusedRegister(const std::string &lower) {
+    if (lower.size() < 4 || lower.size() > 5 || lower.compare(0, 3, "xmm") != 0) return false;
+    if (lower.find_first_not_of("0123456789", 3) != std::string::npos) return false;
+    if (lower.size() == 5 && lower[3] == '0') return false;                      // xmm01 is no register
+    return std::stoi(lower.substr(3)) <= 15;
 }
 
 int registerNumber(const std::string &r, int *bits) {
@@ -187,21 +224,70 @@ const Rule *ruleFor(const std::string &m) {
 }
 
 std::string MasmSpelling::mangle(const std::string &name) {
+    if (name.find(kNameOpen) != std::string::npos) return name;     // made of a name held already
     if (name.find('.') != std::string::npos) {
         std::string out = "$";
         for (char c : name) out += (c == '.') ? '_' : c;
         return out;
     }
-    if (!isReservedInMasm(name)) return name;
-    // A word this spelling never writes as one (div, dup, the x87 words) is given up and keeps the C name, defined
-    // here or not, as cpp11 spells it; one it writes is renamed where this file defines it.
-    if (canUnreserve(name)) { unreserved_.insert(name); return name; }
-    if (defined_.find(name) != defined_.end()) return "$" + name;
-    if (!canUnreserve(name))
-        give_up(name, "'" + name + "' is a name ml64 reserves and this file "
-                      "emits, so an imported symbol cannot be spelled it");
-    unreserved_.insert(name);
-    return name;
+    if (!plainName(name)) return name;
+    if (isRefusedRegister(lowered(name)))
+        give_up(name, "'" + name + "' is one of the registers xmm0-xmm15, which Windows code carries floating-point "
+                      "values in, and c90 refuses those sixteen as names of functions and objects - give it "
+                      "another name");
+    // **Held, and settled when the file is whole** - see spelt. Whether a name clashes is a question of what this
+    // file writes, and that is known only at its end: `test` is a name like any other in a file with no `test`
+    // instruction.
+    return kNameOpen + name + kNameClose;
+}
+
+// **A C name's spelling, the file being whole** (1.22, corrected after the review of WP2.4). Three cases:
+// - the file does not write the word: the name keeps its spelling, and a word of the assembler's is given up with
+//   `OPTION NOKEYWORD` (givenUpByName: the listed words, to which `jnz`, `setz`, `fwait` and 226 more were added
+//   after the review - the first 1.22 stopped ml64 on them). `div` and `dup` are given up even when written: finishText writes the instruction as its bytes
+//   and the fills out;
+// - the file writes it and a symbol cannot also be it (clashesWithWritten): defined here it is `$name`, which only
+//   this file can name, and said so when the name is external; imported, it cannot be spelled and is refused.
+//   `push` is such a word in every file with a function, `test` only where a `test` instruction is;
+// - the file writes it and neither assembler minds (`private`): the name as it is, not given up.
+std::string MasmSpelling::spelt(const std::string &name) {
+    const std::map<std::string, std::string>::const_iterator known = spelt_.find(name);
+    if (known != spelt_.end()) return known->second;
+    const std::string lower = lowered(name);
+    std::string out = name;
+    if (lower == "div" || lower == "dup") {
+        unreserved_.insert(name);
+    } else if (written_.count(lower) == 0) {
+        if (givenUpByName(lower)) unreserved_.insert(name);
+    } else if (clashesWithWritten(lower)) {
+        if (defined_.find(name) == defined_.end())
+            give_up(name, "'" + name + "' is a word the assembler reserves and this file writes as one, so a "
+                          "function or an object of that name defined in another file cannot be named here");
+        if (exported_.find(name) != exported_.end() && renamed_.insert(name).second)      // a static's is its own
+            std::fprintf(stderr, "%s: masm: warning: '%s' is a word the assembler reserves and this file also "
+                                 "writes as one, so it is defined as '$%s' - only this file can name it\n",
+                         program::kName, name.c_str(), name.c_str());
+        out = "$" + name;
+    }
+    spelt_[name] = out;
+    return out;
+}
+
+// A text with every held name settled.
+std::string MasmSpelling::settled(const std::string &text) {
+    if (text.find(kNameOpen) == std::string::npos) return text;
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t open = text.find(kNameOpen, at);
+        if (open == std::string::npos) { out.append(text, at, std::string::npos); break; }
+        out.append(text, at, open - at);
+        const std::size_t close = text.find(kNameClose, open);
+        if (close == std::string::npos) give_up(text.substr(open + 1, 40), "a held name with no end");
+        out += spelt(text.substr(open + 1, close - open - 1));
+        at = close + 1;
+    }
+    return out;
 }
 
 MasmSpelling::Rendered MasmSpelling::render(const Op &x) {
@@ -308,33 +394,78 @@ void MasmSpelling::functionBegin(const std::string &name, bool exported) {
     flushPending();
     if (seg_ != Code) { o_ += "\n.CODE\n"; seg_ = Code; }
 
-    o_ += mangle(name); o_ += " PROC FRAME\n";
+    // **`PROC`, not `PROC FRAME`, and the unwind data written by hand** (1.22, corrected after the review of WP2.4),
+    // as cpp11 writes it: FRAME was a word of every file with a function, so a C function called `frame` could be
+    // defined only as `$frame` and never called from another file. The labels mark where each instruction of the
+    // prologue ends; functionEnd makes the function's .pdata and .xdata from them, the bytes ml64 made of
+    // .PUSHREG, .SETFRAME and .ALLOCSTACK (compared with dumpbin -unwindinfo), and the preamble writes them at the
+    // head of the file, before any word is given up - so SEGMENT, READONLY, IMAGEREL and ENDS, which they need,
+    // are not words of the text either, and `segment` stays a name two files can share.
+    o_ += mangle(name); o_ += " PROC\n";
+    o_ += "$LNbeg$"; o_ += mangle(name); o_ += ":\n";
 }
 
 void MasmSpelling::prologue(int frameSize) {
+    const std::string m = mangle(function_);
+    frameSize_ = frameSize;
     o_ += "  push rbp\n";
-    o_ += "  .PUSHREG rbp\n";
+    o_ += "$LNpush$" + m + ":\n";
     o_ += "  mov rbp, rsp\n";
-
-    o_ += "  .SETFRAME rbp, 0\n";
+    o_ += "$LNfp$" + m + ":\n";
     if (frameSize >= kStackProbeFrom) {
         // a page or more: probed, as cl does (Spelling.h)
         o_ += "  mov eax, "; appendNum(o_, frameSize); o_ += '\n';
         o_ += "  call "; o_ += render(lbl("__chkstk")).text; o_ += '\n';
         o_ += "  sub rsp, rax\n";
-        o_ += "  .ALLOCSTACK "; appendNum(o_, frameSize); o_ += '\n';
     } else if (frameSize > 0) {
         o_ += "  sub rsp, "; appendNum(o_, frameSize); o_ += '\n';
-        o_ += "  .ALLOCSTACK "; appendNum(o_, frameSize); o_ += '\n';
     }
-    o_ += "  .ENDPROLOG\n";
+    if (frameSize > 0) o_ += "$LNalloc$" + m + ":\n";
     if (debug_) { o_ += mangle(CoffSpelling::prologEnd(function_)); o_ += ":\n"; }
 }
 
+// **The function's RUNTIME_FUNCTION and UNWIND_INFO** (see functionBegin): version 1 and no handler; the prologue's
+// size; the count of code slots; rbp the frame register, at offset 0; then the codes, last instruction first -
+// the allocation (UWOP_ALLOC_SMALL to 128 bytes, _LARGE with the size in 8s to 512K, in bytes past that),
+// UWOP_SET_FPREG, UWOP_PUSH_NONVOL rbp - each with the offset its instruction ends at, a label difference, since the
+// assembler chooses the instructions' lengths. The slots are padded to an even count.
 void MasmSpelling::functionEnd(const std::string &name) {
     inFunction_ = false;
+    const std::string m = mangle(name);
     if (debug_) { o_ += mangle(CoffSpelling::codeEnd(name)); o_ += ":\n"; }
-    o_ += mangle(name); o_ += " ENDP\n\n";
+    o_ += "$LNend$" + m + ":\n";
+    o_ += m + " ENDP\n\n";
+
+    std::string &u = unwind_;
+    u += ".pdata SEGMENT READONLY ALIGN(4) 'DATA'\n";
+    u += "$pdata$" + m + " DD imagerel $LNbeg$" + m + "\n";
+    u += "  DD imagerel $LNend$" + m + "\n";
+    u += "  DD imagerel $unwind$" + m + "\n";
+    u += ".pdata ENDS\n";
+
+    const std::string beg = "-$LNbeg$" + m;
+    int slots = 2;
+    std::string alloc;
+    if (frameSize_ > 0 && frameSize_ <= 128) {
+        alloc = "  DB $LNalloc$" + m + beg + ", " + std::to_string(((frameSize_ - 8) / 8) * 16 + 2) + "\n";
+        slots += 1;
+    } else if (frameSize_ > 0 && frameSize_ < 512 * 1024) {
+        alloc = "  DB $LNalloc$" + m + beg + ", 1\n  DW " + std::to_string(frameSize_ / 8) + "\n";
+        slots += 2;
+    } else if (frameSize_ > 0) {
+        alloc = "  DB $LNalloc$" + m + beg + ", 17\n  DD " + std::to_string(frameSize_) + "\n";
+        slots += 3;
+    }
+    u += ".xdata SEGMENT READONLY ALIGN(8) 'DATA'\n";
+    u += "$unwind$" + m + " DB 1\n";
+    u += std::string("  DB ") + (frameSize_ > 0 ? "$LNalloc$" : "$LNfp$") + m + beg + "\n";
+    u += "  DB " + std::to_string(slots) + "\n";
+    u += "  DB 5\n";
+    u += alloc;
+    u += "  DB $LNfp$" + m + beg + ", 3\n";
+    u += "  DB $LNpush$" + m + beg + ", 80\n";
+    if (slots % 2 != 0) u += "  DW 0\n";
+    u += ".xdata ENDS\n\n";
 }
 
 // `.FILE n, "path"` names source file n for GRIDE's masm, which writes the CodeView line table
@@ -349,6 +480,13 @@ std::string MasmSpelling::mangleNames(const std::string &expr) {
     std::string out;
     for (std::size_t i = 0; i < expr.size();) {
         const char c = expr[i];
+        if (c == kNameOpen) {                               // a name mangle holds already
+            std::size_t j = expr.find(kNameClose, i);
+            j = j == std::string::npos ? expr.size() : j + 1;
+            out.append(expr, i, j - i);
+            i = j;
+            continue;
+        }
         if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '$' || c == '?' || c == '@') {
             std::size_t j = i;
             while (j < expr.size() && (std::isalnum(static_cast<unsigned char>(expr[j])) || expr[j] == '_' ||
@@ -611,6 +749,19 @@ static void expandDupFills(std::vector<std::string> &chunks, const std::set<std:
     }
 }
 void MasmSpelling::finishText(std::vector<std::string> &chunks) {
+    // **The names settled, now that the file is whole** (1.22): what the text writes as it is, then each held name
+    // by it - the text's, and the ones the preamble will list. PROC, PRIVATE and NOKEYWORD, PUBLIC and EXTERN are the
+    // preamble's own words, END the postamble's.
+    for (const std::string &text : chunks) writtenWords(text, written_);
+    // `_text` and `_data` are ml64's own segments in every file, whether or not .CODE and .DATA are written.
+    for (const char *w : { "dotname", "noscoped", "proc", "private", "nokeyword", "public", "extern", "end", "_text",
+                           "_data" })
+        written_.insert(w);
+    for (std::string &text : chunks) text = settled(text);
+    for (const std::string &e : exported_) settled(mangle(e));
+    for (const std::string &r : referenced_)
+        if (defined_.find(r) == defined_.end()) settled(mangle(r));
+
     expandDupFills(chunks, unreserved_);
     bool given = false;
     for (const std::string &u : unreserved_)
@@ -647,25 +798,47 @@ void MasmSpelling::finishText(std::vector<std::string> &chunks) {
     }
 }
 
+// **The words a C name gives up, a few to a line** (1.22): one OPTION NOKEYWORD line each had been written, and once
+// `option` is among them every later OPTION line fails; so `option` is the last word - every spelling of it on one
+// last line, since GRIDE's masm keeps `Option` and `option` apart as names and reads OPTION in any case.
+static void writeNoKeyword(std::ostream &sink, const std::set<std::string> &words) {
+    std::string line, last;
+    for (const std::string &w : words) {
+        if (lowered(w) == "option") { last += last.empty() ? w : " " + w; continue; }
+        if (!line.empty() && line.size() + w.size() > 80) { sink << "OPTION NOKEYWORD:<" << line << ">\n"; line.clear(); }
+        line += line.empty() ? w : " " + w;
+    }
+    if (!line.empty()) sink << "OPTION NOKEYWORD:<" << line << ">\n";
+    if (!last.empty()) sink << "OPTION NOKEYWORD:<" << last << ">\n";
+    if (!words.empty()) sink << "\n";
+}
+
 void MasmSpelling::preamble(std::ostream &sink) {
     sink << "; Generated by cc1 for x86_64-windows, in MASM syntax for ml64.\n";
     sink << "; The instruction selection is the same one the Linux backend makes;\n";
     sink << "; only the spelling is Microsoft's. See src/backend/Masm.cpp.\n\n";
 
-    for (const std::string &g : unreserved_)
-        sink << "OPTION NOKEYWORD:<" << g << ">\n";
-    if (!unreserved_.empty()) sink << "\n";
-
     // **A PROC is this file's own unless PUBLIC says otherwise** (1.17), as cpp11 writes it: MASM makes every PROC
     // public by default, so a static function - and an inline definition, which is this file's own - was public too,
     // and two files with a `static int h(void)` each failed to link with LNK2005 (found beside Fable 5.2's review of
     // 2026-12-15). The functions that are external are listed PUBLIC just below.
+    // DOTNAME lets a segment be called `.pdata`, and NOSCOPED lets the unwind data name the labels inside a
+    // procedure (1.22, see functionBegin), as in cpp11's files.
+    sink << "OPTION DOTNAME\n";
+    sink << "OPTION NOSCOPED\n";
     sink << "OPTION PROC:PRIVATE\n\n";
+    // Every function's unwind data, here because no word is given up yet (functionBegin); the labels are the
+    // code's, further down.
+    sink << settled(unwind_);
+    unwind_.clear();
+    // The words given up, after the file's other OPTION line, and `option` last of all: an OPTION line after
+    // NOKEYWORD:<option> is a syntax error (1.22).
+    writeNoKeyword(sink, unreserved_);
     for (const std::string &e : exported_)
-        sink << "PUBLIC " << mangle(e) << "\n";
+        sink << "PUBLIC " << settled(mangle(e)) << "\n";
     for (const std::string &r : referenced_)
         if (defined_.find(r) == defined_.end())
-            sink << "EXTERN " << mangle(r) << ":PROC\n";
+            sink << "EXTERN " << settled(mangle(r)) << ":PROC\n";
     sink << "\n";
 }
 

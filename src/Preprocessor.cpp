@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -43,6 +44,33 @@ std::vector<std::string> splitLines(const std::string &text) {
     }
     if (!current.empty()) out.push_back(current);
     return out;
+}
+
+// **Trigraphs** (1.20, C22; C90 5.1.1.2 phase 1, 5.2.1.1): the nine ??x sequences are replaced before anything else,
+// a ??/ at a line's end splicing the next line as a backslash does. How many were replaced, and the first one's line (from 1)
+// and column, for the one warning a file gets - Microsoft's cl does not replace them unless asked (/Zc:trigraphs).
+int replaceTrigraphs(std::string &text, int *firstLine, std::size_t *firstColumn) {
+    static const char from[] = "=(/)'<!>-", to[] = "#[\\]^{|}~";
+    int count = 0, line = 1;
+    std::size_t lineStart = 0;
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); i++) {
+        const char c = text[i];
+        if (c == '\n') { line++; lineStart = i + 1; }
+        if (c == '?' && i + 2 < text.size() && text[i + 1] == '?') {
+            const char *k = std::strchr(from, text[i + 2]);
+            if (k != nullptr && text[i + 2] != '\0') {
+                if (count++ == 0) { *firstLine = line; *firstColumn = i - lineStart; }
+                out += to[k - from];
+                i += 2;
+                continue;
+            }
+        }
+        out += c;
+    }
+    if (count != 0) text.swap(out);
+    return count;
 }
 
 const int kMaxIncludeDepth = 32;
@@ -466,6 +494,10 @@ long long Preprocessor::evalCondition(const std::string &raw, int fileIndex, int
         int lineNo;
         const std::string &line;
         std::size_t i = 0;
+        // **An operand that is not evaluated raises no error** (1.20, C14; C90 6.4, 6.8.1): the right of '||' after
+        // a true left, of '&&' after a false one, and the arm of '?:' not taken - `#if 2 || 1 / 0` is 1. Above 0
+        // while such an operand is read: a division by zero in it is 0, not "division by zero in this condition".
+        int dead = 0;
 
         void skip() {
             while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) i++;
@@ -486,11 +518,22 @@ long long Preprocessor::evalCondition(const std::string &raw, int fileIndex, int
         }
         [[noreturn]] void bad(const std::string &m) { pp->fail(fileIndex, lineNo, line, 0, m); }
 
+        // **A condition's nesting is bounded** (1.20, the review of WP2.1): each '(', prefix operator and '?:' is one
+        // level of this evaluator's own, and three million parentheses ended c90 with a stack overflow and no word.
+        int depth = 0;
+        void deeper() {
+            if (++depth > 2048)
+                bad("this condition is nested more than 2048 levels deep - parentheses, prefix operators and '?:' "
+                    "counted together");
+        }
+
         long long primary() {
             skip();
             if (i >= s.size()) bad("this condition ends too early");
             if (take("(")) {
+                deeper();
                 long long v = cond();
+                depth--;
                 skip();
                 if (!take(")")) bad("this condition is missing a ')'");
                 return v;
@@ -524,10 +567,13 @@ long long Preprocessor::evalCondition(const std::string &raw, int fileIndex, int
         }
         long long unary() {
             skip();
-            if (take("!")) return !unary();
-            if (take("~")) return ~unary();
-            if (take("-")) return -unary();
-            if (take("+")) return unary();
+            const char op = i < s.size() ? s[i] : '\0';
+            if (take("!") || take("~") || take("-") || take("+")) {
+                deeper();
+                const long long v = unary();
+                depth--;
+                return op == '!' ? !v : op == '~' ? ~v : op == '-' ? -v : v;
+            }
             return primary();
         }
         long long mul() {
@@ -535,8 +581,14 @@ long long Preprocessor::evalCondition(const std::string &raw, int fileIndex, int
             for (;;) {
                 skip();
                 if (take("*")) v = v * unary();
-                else if (take("/")) { long r = unary(); if (!r) bad("division by zero in this condition"); v = v / r; }
-                else if (take("%")) { long r = unary(); if (!r) bad("division by zero in this condition"); v = v % r; }
+                else if (take("/") || take("%")) {
+                    const bool divide = s[i - 1] == '/';
+                    long long r = unary();
+                    if (r == 0) { if (!dead) bad("division by zero in this condition"); v = 0; continue; }
+                    // LLONG_MIN / -1 overflows: as the machine would wrap it, without the trap
+                    if (r == -1) { v = divide ? static_cast<long long>(0ULL - static_cast<unsigned long long>(v)) : 0; continue; }
+                    v = divide ? v / r : v % r;
+                }
                 else return v;
             }
         }
@@ -578,19 +630,47 @@ long long Preprocessor::evalCondition(const std::string &raw, int fileIndex, int
                 else return v;
             }
         }
-        long bitAnd() { long v = eq(); for (;;) { skip(); if (take("&")) v = v & eq(); else return v; } }
-        long bitXor() { long v = bitAnd(); for (;;) { skip(); if (take("^")) v = v ^ bitAnd(); else return v; } }
-        long bitOr()  { long v = bitXor(); for (;;) { skip(); if (take("|")) v = v | bitXor(); else return v; } }
-        long land()   { long v = bitOr(); for (;;) { skip(); if (take("&&")) { long r = bitOr(); v = (v && r); } else return v; } }
-        long lor()    { long v = land(); for (;;) { skip(); if (take("||")) { long r = land(); v = (v || r); } else return v; } }
+        long long bitAnd() { long long v = eq(); for (;;) { skip(); if (take("&")) v = v & eq(); else return v; } }
+        long long bitXor() { long long v = bitAnd(); for (;;) { skip(); if (take("^")) v = v ^ bitAnd(); else return v; } }
+        long long bitOr()  { long long v = bitXor(); for (;;) { skip(); if (take("|")) v = v | bitXor(); else return v; } }
+        long long land() {
+            long long v = bitOr();
+            for (;;) {
+                skip();
+                if (!take("&&")) return v;
+                const bool skipped = !v;
+                if (skipped) dead++;
+                long long r = bitOr();
+                if (skipped) dead--;
+                v = (v && r);
+            }
+        }
+        long long lor() {
+            long long v = land();
+            for (;;) {
+                skip();
+                if (!take("||")) return v;
+                const bool skipped = v != 0;
+                if (skipped) dead++;
+                long long r = land();
+                if (skipped) dead--;
+                v = (v || r);
+            }
+        }
         long long cond() {
             long long c = lor();
             skip();
             if (!take("?")) return c;
+            deeper();
+            if (!c) dead++;
             long long a = cond();
+            if (!c) dead--;
             skip();
             if (!take(":")) bad("this condition is missing the ':' of a '?:'");
+            if (c) dead++;
             long long b = cond();
+            if (c) dead--;
+            depth--;
             return c ? a : b;
         }
     };
@@ -937,7 +1017,19 @@ void Preprocessor::directive(const std::string &line, int fileIndex, int lineNo)
 
 void Preprocessor::processFile(const std::string &path, int fileIndex) {
     Source file = Source::fromFile(path);
-    std::vector<std::string> lines = splitLines(file.text());
+    std::string text = file.text();
+    int trigraphLine = 0;
+    std::size_t trigraphColumn = 0;
+    const int trigraphs = text.find("??") == std::string::npos ? 0 : replaceTrigraphs(text, &trigraphLine, &trigraphColumn);
+    if (trigraphs != 0) {
+        const std::vector<std::string> raw = splitLines(file.text());
+        const std::string shown = trigraphLine - 1 < static_cast<int>(raw.size()) ? raw[trigraphLine - 1] : std::string();
+        warn(fileIndex, trigraphLine, shown, trigraphColumn,
+             std::to_string(trigraphs) + (trigraphs == 1 ? " trigraph" : " trigraphs") + " in this file, the first here, " +
+             "replaced as C90 5.2.1.1 asks (??/ is '\\', ??( is '[', ...) - Microsoft's cl leaves them as they are " +
+             "unless it is given /Zc:trigraphs");
+    }
+    std::vector<std::string> lines = splitLines(text);
 
     std::size_t condsAtEntry = conds_.size();
 

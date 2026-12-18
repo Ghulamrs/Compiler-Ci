@@ -135,7 +135,41 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // assignment saved A4 alone while the address was made, so `da[gd > 1.0 ? 1 : 0] = 2.5` stored 1e+19 (and `+=`, an
 // assignment too); and a C name that is also a register's (a4, B3, b15, A0) is written ||B3||, TI's escape, where
 // asm6x had read the register - `int B3(int)` returned its argument. cases\review18.c.
-const char *cc1Version() { return "1.19"; }
+// 1.20 (2026-12-16, the audit's mending plan WP2.1, the front end): nesting past 2048 levels - parentheses, blocks,
+// statements, operators, initialisers - is refused with a message, and c90 has 256 MB of stack, where 1000 nested
+// parentheses or a sum of 3001 terms had ended it with a stack overflow and no word (C6); a struct or union tag
+// declared again in a block is that block's own (C10); `(int)3.9` is an integer constant (C11); `#if` reads the
+// right of `||` and `&&`, and the arm of `?:`, that it does not need without a division by zero error (C14); a file
+// of tables alone compiles, and an empty one is a warning (C15 B); two members of one name are an error (C15 C);
+// `restrict`, `__restrict` and `__restrict__` after a '*' are taken and ignored (C17); the nine trigraphs are
+// replaced, with a warning (C22). cases\frontend20.c. After the review of WP2.1 (the same day, still 1.20): a tag named
+// in a block before it is defined there is one type, where the first writing made two; a run of labels before a
+// statement is read in a loop and is not nesting (5000 case labels compile); one expression may chain 250,000
+// operators and an #if condition nest 2048 levels, past which each is refused by name - a sum of a million terms
+// and an #if of three million parentheses had still ended in a stack overflow.
+// 1.21 (2026-12-16, the audit's mending plan WP2.2, code generation): `arr->m` decays the array (C7); postfix `++`
+// and `--` on a bit-field read it into a slot and write it back (C9); a member of a struct that an assignment, a
+// comma or a `?:` gives is read from a slot the struct is kept in, as a call's result is, and such a member, an
+// assignment and a comma have no address (C12) - 1.20 said "codegen: this has no address", with no line;
+// <stdbool.h> and <iso646.h> (C16); c90's own C6747 link gives a 1 MB stack in a memory range of its own at the
+// bottom of RAM, where 16 KB above .bss had let `int a[5000]` in two frames run over the data (C19); and for the
+// C6747 a call of an interrupt function is refused - `f()`, `(f)()`, `(*f)()`, `(&f)()` - also one written before
+// the word or the #pragma INTERRUPT that makes it one (C23). cases\codegen21.c.
+// 1.22 (2026-12-16, the mending plan's WP2.4, item C4 of the audit): a C name that is a word ml64 reserves - `str`,
+// `code`, `option`, `frame`, `addr`, `echo`, `repeat`, `equ`, `real4`, `subtitle` - builds on Windows, with
+// ml64 and with GRIDE's masm: the reserved words are ml64's own 2312 (src/backend/MasmReservedWords.inc, shared with
+// cpp11), where 337 had been listed. A listed word the file does not itself write is given up with OPTION NOKEYWORD
+// and keeps its name (before, only div, dup and the x87 words were) - a listed word only, since ml64 may give up
+// another word for one it does not know, `<push_back>` giving up PUSH - the words after OPTION PROC:PRIVATE and
+// every spelling of `option` on one last line; `section`, GRIDE's masm's word, the same; a word the file does write
+// (SECTIONREL under -g, the instructions and registers it uses, `_bss` beside zeroed data) is renamed `$name` where
+// defined, with a warning when the name is external, and refused where imported. What a file writes is collected
+// from its text, not from a list. Functions are written `PROC`, and their unwind data by hand at the head of the
+// file, so `frame` is no word of it (it was `PROC FRAME`). Of the registers' names only xmm0-xmm15
+// are refused by name (question Q3: refused at first were all but the general and segment registers', `k1`, `ymm2`,
+// `cr0` as well; the user decided on 2026-12-17 that those build). cases\asmwords*.c. (Corrected the same day after
+// Fable 5.2's review, docs\reviews\mending-2026-12\WP2.4-fable-review.md.)
+const char *cc1Version() { return "1.22"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
@@ -489,18 +523,25 @@ std::string Driver::tiLinker() const {
 }
 
 // The linker command file lnk6x needs: one flat memory for the C6747 and
-// every section the compilers and TI's runtime write placed in it - the same
-// file RIDE and VM6747's tests link with.
+// every section the compilers and TI's runtime write placed in it - as the
+// file RIDE and VM6747's tests link with does. **1.21 (C19): a 1 MB stack, as the IDE's plan gives, in a range of
+// its own, the first megabyte of RAM** - 16 KB was too little for `int a[5000]` in two frames, and the stack, which
+// lay above .bss, grew down into the program's data without a word; at the bottom an overflow leaves RAM and
+// faults. The range is what puts it there: lnk6x, GRIDE's and TI's, lays the sections of one range out by size, the
+// largest first, whatever order this file names them in, so a stack named first in RAM would lie above any section
+// larger than itself (the review of WP2.2: 2.4 MB of .bss went below it).
 static const char *const kTiLinkCommands =
     "--rom_model\n"
-    "--stack_size=0x4000\n"
+    "--stack_size=0x100000\n"
     "--heap_size=0x100000\n"
     "MEMORY\n"
     "{\n"
-    "    RAM : origin = 0xC0000000, length = 0x04000000\n"
+    "    STACK : origin = 0xC0000000, length = 0x00100000\n"
+    "    RAM   : origin = 0xC0100000, length = 0x03F00000\n"
     "}\n"
     "SECTIONS\n"
     "{\n"
+    "    .stack       > STACK\n"
     "    .text        > RAM\n"
     "    .const       > RAM\n"
     "    .data        > RAM\n"
@@ -513,7 +554,6 @@ static const char *const kTiLinkCommands =
     "    .init_array  > RAM\n"
     "    .switch      > RAM\n"
     "    .cio         > RAM\n"
-    "    .stack       > RAM\n"
     "    .sysmem      > RAM\n"
     "    .vm6747.eh   > RAM\n"
     "    .c6xabi.exidx > RAM\n"

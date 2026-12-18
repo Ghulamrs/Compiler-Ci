@@ -25,6 +25,30 @@
 #             there is a <name>.expected). Its state is "pass", or "known <WP>" for a fault not yet mended: such a row
 #             is reported as "known" and not counted while it fails, and counted as a failure ("NOW PASSES") once it
 #             passes - the package that mends it sets its state to pass.
+#   frontend20  the audit's front-end refusals (1.20, mending plan WP2.1), at -O0 and -O2: a tag declared again in a
+#             block, (int)3.9 as an integer constant, #if 2 || 1 / 0, restrict, trigraphs, and a file of tables alone
+#             (frontend20tab.c) linked with it; a member declared twice and #if 0 || 1 / 0 refused; an empty file a
+#             warning; 3000 nested parentheses or blocks refused by name, 1000 and a sum of 200,000 terms built.
+#             After the review of WP2.1: a tag named in a block before it is defined there, a run of labels, 5000
+#             case labels in a row built and run, a sum of 300,000 terms refused by name, `int restrict x;` refused
+#             with the note
+#   codegen21  the audit's code-generation refusals (1.21, mending plan WP2.2), at -O0 and -O2: arr->m, postfix ++ and
+#             -- on bit-fields, a member of a struct an assignment, a comma or a ?: gives, <stdbool.h> and <iso646.h>,
+#             and frames of 20 KB eight deep in the 1 MB stack; & of an assignment and of a struct value's member
+#             refused, and on the C6747 a call of an interrupt function made before #pragma INTERRUPT names it.
+#             After the review of WP2.2: the stack below a program with sections over 1 MB (codegen21stack.c, addresses
+#             compared), and a call of an interrupt function in five spellings (codegen21isr.c: the word, __interrupt,
+#             (f)(), (*f)(), (&f)() before the pragma) refused for the C6747, built and run for Windows
+#   asmwords  names that are words ml64 reserves (1.22, mending plan WP2.4), functions and objects, at -O0 and -O2 on
+#             both targets, as cl's; on Windows xmm0 as a name refused by name (asmwordsreg.c: xmm0-xmm15 alone, as the
+#             user decided question Q3), and xmm15, the last of them (asmwordsreg15.c); on the C6747 both built.
+#             After the review of WP2.4, on Windows and through both assemblers - c90's own line (ml64) and the IDE's
+#             (c90 -S, then GRIDE's masm, Release's and Debug's options): such names defined in one file and used in
+#             another (asmwords2a.c, asmwords2b.c: frame, setp, lock, jnz); words the first list missed, _bss and
+#             section (asmwords3.c); and, for masm, option in two spellings (asmwordsopt.c). After the user's answer to
+#             Q3: the names of the other register families - k1, ymm2, cr0, zmm31, xmm16, dr7, mm1, tmm0, bnd1 - and
+#             tr3, which is no word of ml64's and builds as the ordinary name it is,
+#             defined in one file and used in another, through both assemblers (asmwordsreg2a.c, asmwordsreg2b.c)
 # A program that cannot be started ("Access is denied" - the machine's antivirus) or that has gone after its build is
 # built and run once more; if that fails the same way it is reported "blocked (antivirus?)", not as a wrong output
 # (the audit, C27). -SelfTest proves it: a program locked against execution must come out blocked.
@@ -133,6 +157,44 @@ foreach ($target in "windows", "tms6747") {
         Say ($b.Code -eq 0) "$target review18 $($lv): built" $b.Text
         if ($b.Code -eq 0) { $got = Program (Join-Path $w "review18$lv$ext"); Say ($got -eq (Expected "review18")) "$target review18 $($lv): as cl's" "got: $got" }
     }
+    # frontend20, at both levels, with a file of tables alone
+    foreach ($lv in "-O0", "-O2") {
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "frontend20.c"), (Join-Path $cases "frontend20tab.c"), "-o", (Join-Path $w "frontend20$lv$ext")))
+        Say ($b.Code -eq 0) "$target frontend20 $($lv): built" $b.Text
+        Say ($b.Text -match "9 trigraphs in this file") "$target frontend20 $($lv): the trigraphs said" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "frontend20$lv$ext"); Say ($got -eq (Expected "frontend20")) "$target frontend20 $($lv): as cl's" "got: $got" }
+    }
+    $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "frontend20bad.c"), "-o", (Join-Path $w "frontend20bad.s")))
+    Say ($b.Code -ne 0 -and $b.Text -match "member 'r' is declared twice in struct S") "$target frontend20: a member declared twice refused" $b.Text
+    $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "frontend20if.c"), "-o", (Join-Path $w "frontend20if.s")))
+    Say ($b.Code -ne 0 -and $b.Text -match "division by zero in this condition") "$target frontend20: #if 0 || 1 / 0 refused" $b.Text
+    Set-Content -Path (Join-Path $w "empty.c") -Value "" -NoNewline
+    $b = Run $c90 ($arch + @("-nologo", "-c", (Join-Path $w "empty.c"), "-o", (Join-Path $w "empty.obj")))
+    Say ($b.Code -eq 0 -and $b.Text -match "this file declares nothing") "$target frontend20: an empty file a warning only" $b.Text
+    # nesting (C6): 3000 parentheses and 3000 blocks refused by name, 1000 parentheses and a sum of 200,000 terms built
+    $deep = @{ "pp1000" = "int main(void) { return " + ("(" * 1000) + "0" + (")" * 1000) + "; }";
+               "pp3000" = "int main(void) { return " + ("(" * 3000) + "0" + (")" * 3000) + "; }";
+               "bb3000" = "int main(void) { " + ("{" * 3000) + ("}" * 3000) + " return 0; }";
+               "sum200k" = "int a = 0; int main(void) { return " + ("a + " * 200000) + "a; }" }
+    $caseRun = New-Object System.Text.StringBuilder
+    foreach ($i in 1..5000) { [void]$caseRun.Append("case $($i): ") }
+    $deep["case5000"] = "int f(int a) { switch (a) { " + $caseRun.ToString() + "return 1; } return 0; } int main(void) { return f(5000) * 2 + f(0) - 2; }"
+    $deep["sum300k"] = "int a = 0; int main(void) { return " + ("a + " * 300000) + "a; }"
+    foreach ($k in $deep.Keys) { Set-Content -Path (Join-Path $w "$k.c") -Value $deep[$k] }
+    foreach ($k in "pp3000", "bb3000") {
+        $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $w "$k.c"), "-o", (Join-Path $w "$k.s")))
+        Say ($b.Code -eq 1 -and $b.Text -match "nested more than 2048 levels deep") "$target nesting: $k refused with the message" $b.Text
+    }
+    $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $w "sum300k.c"), "-o", (Join-Path $w "sum300k.s")))
+    Say ($b.Code -eq 1 -and $b.Text -match "a chain of more than 250000 operators") "$target nesting: sum300k refused with the message" $b.Text
+    Set-Content -Path (Join-Path $w "restrictx.c") -Value "int restrict x;"
+    $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $w "restrictx.c"), "-o", (Join-Path $w "restrictx.s")))
+    Say ($b.Code -eq 1 -and $b.Text -match "expected ';'" -and $b.Text -match "c90 takes it just after a '\*'") "$target frontend20: int restrict x; refused with the note" $b.Text
+    foreach ($k in "pp1000", "sum200k", "case5000") {
+        $b = Run $c90 ($arch + @("-nologo", (Join-Path $w "$k.c"), "-o", (Join-Path $w "$k$ext")))
+        Say ($b.Code -eq 0) "$target nesting: $k built" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "$k$ext"); Say ($got -eq "") "$target nesting: $k ran" "got: $got" }
+    }
     # inline2: two files, one header
     $b = Run $c90 ($arch + @("-nologo", (Join-Path $cases "inlineA.c"), (Join-Path $cases "inlineB.c"), "-o", (Join-Path $w "inline2$ext")))
     Say ($b.Code -eq 0) "$target inline2: built and linked" $b.Text
@@ -143,6 +205,83 @@ foreach ($target in "windows", "tms6747") {
     Say ($b.Text -match "'inline' is for a function, and this declares no function") "$target refused: inline on an object" $b.Text
     $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "refused2.c"), "-o", (Join-Path $w "refused2.s")))
     Say ($b.Code -ne 0 -and $b.Text -match "of a function's address") "$target refused: & of a function's address" $b.Text
+    # codegen21, at both levels
+    foreach ($lv in "-O0", "-O2") {
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "codegen21.c"), "-o", (Join-Path $w "codegen21$lv$ext")))
+        Say ($b.Code -eq 0) "$target codegen21 $($lv): built" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "codegen21$lv$ext"); Say ($got -eq (Expected "codegen21")) "$target codegen21 $($lv): as cl's" "got: $got" }
+    }
+    $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "codegen21addr.c"), "-o", (Join-Path $w "codegen21addr.s")))
+    Say ($b.Code -ne 0 -and $b.Text -match "an assignment or a comma is not an lvalue") "$target codegen21: & of an assignment refused" $b.Text
+    $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "codegen21mem.c"), "-o", (Join-Path $w "codegen21mem.s")))
+    Say ($b.Code -ne 0 -and $b.Text -match "is a member of a struct value") "$target codegen21: & of a struct value's member refused" $b.Text
+    if ($target -eq "tms6747") {
+        $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "codegen21int.c"), "-o", (Join-Path $w "codegen21int.s")))
+        Say ($b.Code -ne 0 -and $b.Text -match "entered by the hardware, not called") "$target codegen21: a call of an interrupt function refused" $b.Text
+        foreach ($form in 1..5) {
+            $b = Run $c90 ($arch + @("-nologo", "-DFORM=$form", "-S", (Join-Path $cases "codegen21isr.c"), "-o", (Join-Path $w "codegen21isr$form.s")))
+            Say ($b.Code -ne 0 -and $b.Text -match "'tick' is an interrupt function.*entered by the hardware, not called") "$target codegen21isr: form $form refused" $b.Text
+        }
+        # the stack below the program, whatever the sizes of its sections
+        $b = Run $c90 ($arch + @("-nologo", (Join-Path $cases "codegen21stack.c"), "-o", (Join-Path $w "codegen21stack$ext")))
+        Say ($b.Code -eq 0) "$target codegen21stack: built" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "codegen21stack$ext"); Say ($got -eq "the stack is below the program 3") "$target codegen21stack: the stack is below sections over 1 MB" "got: $got" }
+    } else {
+        # for Windows the word and the pragma make an ordinary function, which may be called
+        foreach ($form in 1..5) {
+            $b = Run $c90 ($arch + @("-nologo", "-DFORM=$form", (Join-Path $cases "codegen21isr.c"), "-o", (Join-Path $w "codegen21isr$form$ext")))
+            Say ($b.Code -eq 0) "$target codegen21isr: form $form built" $b.Text
+            if ($b.Code -eq 0) { $got = Program (Join-Path $w "codegen21isr$form$ext"); Say ($got -eq "ticks 2") "$target codegen21isr: form $form ran" "got: $got" }
+        }
+    }
+    # asmwords, at both levels; xmm0-xmm15 refused as names on Windows only
+    foreach ($lv in "-O0", "-O2") {
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "asmwords.c"), "-o", (Join-Path $w "asmwords$lv$ext")))
+        Say ($b.Code -eq 0) "$target asmwords $($lv): built" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "asmwords$lv$ext"); Say ($got -eq (Expected "asmwords")) "$target asmwords $($lv): as cl's" "got: $got" }
+    }
+    $b = Run $c90 ($arch + @("-nologo", (Join-Path $cases "asmwordsreg.c"), "-o", (Join-Path $w "asmwordsreg$ext")))
+    if ($target -eq "tms6747") { Say ($b.Code -eq 0) "$target asmwords: xmm0 a name like any other" $b.Text }
+    else { Say ($b.Code -ne 0 -and $b.Text -match "'xmm0' is one of the registers xmm0-xmm15") "$target asmwords: xmm0 refused by name" $b.Text }
+    $b = Run $c90 ($arch + @("-nologo", (Join-Path $cases "asmwordsreg15.c"), "-o", (Join-Path $w "asmwordsreg15$ext")))
+    if ($target -eq "tms6747") { Say ($b.Code -eq 0) "$target asmwords: xmm15 a name like any other" $b.Text }
+    else { Say ($b.Code -ne 0 -and $b.Text -match "'xmm15' is one of the registers xmm0-xmm15") "$target asmwords: xmm15, the last of the sixteen, refused by name" $b.Text }
+    if ($target -eq "windows") {
+        # c90's own line: ml64
+        $b = Run $c90 @("-nologo", (Join-Path $cases "asmwords2a.c"), (Join-Path $cases "asmwords2b.c"), "-o", (Join-Path $w "asmwords2.exe"))
+        Say ($b.Code -eq 0) "$target asmwords: two files sharing frame, setp, lock, jnz built (ml64)" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "asmwords2.exe"); Say ($got -eq (Expected "asmwords2")) "$target asmwords: two files (ml64) as cl's" "got: $got" }
+        foreach ($lv in "-O0", "-O2") {
+            $b = Run $c90 @("-nologo", $lv, (Join-Path $cases "asmwordsreg2a.c"), (Join-Path $cases "asmwordsreg2b.c"), "-o", (Join-Path $w "asmwordsreg2$lv.exe"))
+            Say ($b.Code -eq 0) "$target asmwords: two files sharing k1, ymm2, cr0 and other registers' names built (ml64, $lv)" $b.Text
+            if ($b.Code -eq 0) { $got = Program (Join-Path $w "asmwordsreg2$lv.exe"); Say ($got -eq (Expected "asmwordsreg2")) "$target asmwords: registers' names (ml64, $lv) as cl's" "got: $got" }
+        }
+        $b = Run $c90 @("-nologo", "-O2", (Join-Path $cases "asmwords3.c"), "-o", (Join-Path $w "asmwords3.exe"))
+        Say ($b.Code -eq 0) "$target asmwords: jnz, setz, fwait, _bss, section built (ml64)" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "asmwords3.exe"); Say ($got -eq (Expected "asmwords3")) "$target asmwords: jnz, setz, fwait, _bss, section (ml64) as cl's" "got: $got" }
+        # the IDE's line: c90 -S, GRIDE's masm, the objects linked - with Release's options and with Debug's
+        $masm = Join-Path $Bin "masm.exe"
+        foreach ($cfg in "Release", "Debug") {
+            $opts = if ($cfg -eq "Debug") { @("-g", "-masm=masm") } else { @("-O2") }
+            foreach ($set in @("asmwords2", "asmwords2a", "asmwords2b"), @("asmwords3", "asmwords3"), @("asmwordsopt", "asmwordsopt"), @("asmwordsreg2", "asmwordsreg2a", "asmwordsreg2b")) {
+                $name = $set[0]
+                $objs = @()
+                $ok = $true
+                $said = ""
+                foreach ($src in $set[1..($set.Count - 1)]) {
+                    $s = Join-Path $w "$src-$cfg.s"
+                    $o = Join-Path $w "$src-$cfg.obj"
+                    $b = Run $c90 (@("-nologo", "-S") + $opts + @((Join-Path $cases "$src.c"), "-o", $s))
+                    if ($b.Code -eq 0) { $b = Run $masm @("-t", "x64", $s, "-o", $o) }
+                    if ($b.Code -ne 0) { $ok = $false; $said = $b.Text }
+                    $objs += $o
+                }
+                if ($ok) { $b = Run $c90 (@("-nologo") + $objs + @("-o", (Join-Path $w "$name-$cfg.exe"))); if ($b.Code -ne 0) { $ok = $false; $said = $b.Text } }
+                Say $ok "$target $($name): built by the IDE's line (masm, $cfg)" $said
+                if ($ok) { $got = Program (Join-Path $w "$name-$cfg.exe"); Say ($got -eq (Expected $name)) "$target $($name): (masm, $cfg) as cl's" "got: $got" }
+            }
+        }
+    }
     # suffix
     $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "CPLUS.CPP"), "-o", (Join-Path $w "cplus.s")))
     Say ($b.Code -ne 0 -and $b.Text -match "\.CPP") "$target suffix: .CPP refused by its name" $b.Text

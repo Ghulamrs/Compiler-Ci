@@ -1,7 +1,7 @@
 ©2026 G. R. Akhtar - ISO C 90
-Release seal, version 1.19, sealed 16-12-2026
+Release seal, version 1.22, sealed 18-12-2026
 Written by tools/seal; check it with `tools/seal check`.
-CRC32  size  file - 54 files, seal 499CD14F
+CRC32  size  file - 55 files, seal D235C3D2
 ------------------------------------------------------------------
 65B6BFC3      2538  lib/assert.h
 978C1DCB      1245  lib/ctype.h
@@ -21,19 +21,19 @@ F4D14491      2432  lib/stdlib.h
 D822292C      3007  lib/time.h
 8C8B02D6      1547  msvc/compat/unistd.h
 A2033F7A     19476  src/Ast.h
-806A2C57     57862  src/Driver.cpp
+41241C0A     62305  src/Driver.cpp
 6E6899B5      3564  src/Driver.h
-FF2439D2      9214  src/Lexer.cpp
+7290BFB8      9318  src/Lexer.cpp
 779AEACA       994  src/Lexer.h
 7DBE9C6A       483  src/Name.h
-2BCDB1B4    149708  src/Parser.cpp
-9E945346     17017  src/Parser.h
-DD58063C     44386  src/Preprocessor.cpp
+379B7C84    165280  src/Parser.cpp
+D5B3C163     20988  src/Parser.h
+1338B4FB     48414  src/Preprocessor.cpp
 9D30EB7E      3501  src/Preprocessor.h
-61B299FC      7981  src/Source.cpp
+D006E993      8039  src/Source.cpp
 B6F20AB1      1387  src/Source.h
-0CC2EE07      8330  src/Type.cpp
-7F658CFC      4755  src/Type.h
+73400E58      8879  src/Type.cpp
+E8794299      5131  src/Type.h
 D64F61F5     35763  src/backend/Arm64Darwin.cpp
 D656912C      4102  src/backend/Arm64Darwin.h
 292E5E11      3681  src/backend/Backend.cpp
@@ -42,8 +42,9 @@ FB555466     18587  src/backend/CodeView.cpp
 E4C13E59      1925  src/backend/CodeView.h
 012CC373     15085  src/backend/Dwarf.cpp
 513ADC39      1373  src/backend/Dwarf.h
-EDE4AC86     28133  src/backend/Masm.cpp
-38C2579A      3892  src/backend/Masm.h
+D9441896     38705  src/backend/Masm.cpp
+C1513C33      4520  src/backend/Masm.h
+1E20846B     20259  src/backend/MasmReservedWords.inc
 B7B54FCF     63705  src/backend/Optimizer.cpp
 F0EDE2CA      8795  src/backend/Optimizer.h
 6E10DFEC      7435  src/backend/Spelling.cpp
@@ -58,4 +59,4 @@ CCC64C6F      3555  src/backend/X86_64Windows.cpp
 3C4167CA      1346  src/backend/X86_64Windows.h
 38038969      1407  src/main.cpp
 ------------------------------------------------------------------
-Sealed on 16-12-2026
+Sealed on 18-12-2026
