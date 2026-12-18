@@ -185,7 +185,10 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // ends a // comment's line, which carries the next line into the comment. cases\trigraph26*.c. And a ';' on its own
 // at file scope - `INIT_STRA(TESTER, test, { 0.0 });` with an empty INIT_STRA - is passed over, as TI's cl6x, cl and
 // gcc pass it over; it was "expected a type". cases\semicolon26.c.
-const char *cc1Version() { return "1.26"; }
+// 1.27 (2026-12-18, this repository): the trigraph warning's text spells ??/ and ??( with an escaped '?', so a
+// compiler with trigraphs on - clang and g++ under -std=c++14 - reads the message as cl does; it had stopped the
+// Mac build under -Werror. The message itself is unchanged.
+const char *cc1Version() { return "1.27"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }

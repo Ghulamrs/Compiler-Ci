@@ -101,7 +101,11 @@ all: $(TARGET)
 
 # cpp11's C6000 scheduler, one source for both compilers (c90's tms6747 -O1 and -O2): compiled in
 # from cpp11's folder beside this one, where src/backend/Tms6747.cpp includes its header from.
-CPP11DIR ?= ../C++Optimize
+# GRIDE keeps the two side by side (../C++Optimize); this workspace keeps C++Optimize one level up
+# (../../C++Optimize). The header's "../../../C++Optimize/..." is then found through -iquote: from
+# $(CPP11DIR)/src/optimizer, three levels up is the folder that holds C++Optimize, in either layout.
+CPP11DIR ?= $(firstword $(wildcard ../C++Optimize ../../C++Optimize) ../C++Optimize)
+CXXFLAGS += -iquote $(CPP11DIR)/src/optimizer
 C6XSRCS   = $(CPP11DIR)/src/optimizer/C6xSched.cpp $(CPP11DIR)/src/optimizer/C6xPipe.cpp
 C6XOBJS   = $(OBJDIR)/cpp11/C6xSched.o $(OBJDIR)/cpp11/C6xPipe.o
 DEPS     += $(C6XOBJS:.o=.d)

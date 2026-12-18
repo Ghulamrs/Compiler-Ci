@@ -1066,7 +1066,7 @@ void Preprocessor::processFile(const std::string &path, int fileIndex) {
         const std::string shown = trigraphLine - 1 < static_cast<int>(raw.size()) ? raw[trigraphLine - 1] : std::string();
         warn(fileIndex, trigraphLine, shown, trigraphColumn,
              std::to_string(trigraphs) + (trigraphs == 1 ? " trigraph" : " trigraphs") + " in this file, the first here, " +
-             "replaced as C90 5.2.1.1 asks (??/ is '\\', ??( is '[', ...) - Microsoft's cl leaves them as they are " +
+             "replaced as C90 5.2.1.1 asks (?\?/ is '\\', ?\?( is '[', ...) - Microsoft's cl leaves them as they are " +
              "unless it is given /Zc:trigraphs");
     }
     std::vector<std::string> lines = splitLines(text);
