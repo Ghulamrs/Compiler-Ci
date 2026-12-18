@@ -19,10 +19,22 @@
 #   refused   inline on an object refused, & of a function's address refused, a macro again against a -D said (1.17)
 #   review18  what the full-scale audit of 2026-12-16 found (1.19), at -O0 and -O2: a long long or double assigned to
 #             an element whose address takes a double or a long long, and C names that are registers' (a4, B3, b15, A0)
-# Run from any folder: run-c90.ps1 [-Bin <folder with c90.exe and its tools>]. Exits 1 on any failure.
+#   audit     the full-scale audit of 2026-12-16's reproducers for c90 (cases\audit.tsv, files in cases\audit\): each row
+#             names its files, targets, levels and what is expected - "output" (cl's, in <name>.expected), "refused
+#             /regex/" (an error that says so), "warned /regex/;/regex/" (built, each warning said, and cl's output when
+#             there is a <name>.expected). Its state is "pass", or "known <WP>" for a fault not yet mended: such a row
+#             is reported as "known" and not counted while it fails, and counted as a failure ("NOW PASSES") once it
+#             passes - the package that mends it sets its state to pass.
+# A program that cannot be started ("Access is denied" - the machine's antivirus) or that has gone after its build is
+# built and run once more; if that fails the same way it is reported "blocked (antivirus?)", not as a wrong output
+# (the audit, C27). -SelfTest proves it: a program locked against execution must come out blocked.
+# Run from any folder: run-c90.ps1 [-Bin <folder with c90.exe and its tools>] [-Only <regex on the audit's names>]
+# [-SelfTest]. Exits 1 on any failure.
 param(
     [string]$Bin = (Join-Path $PSScriptRoot "..\..\..\..\GRIDEd\x64\Release"),
-    [string]$Out = (Join-Path $env:TEMP "c90-tests")
+    [string]$Out = (Join-Path $env:TEMP "c90-tests"),
+    [string]$Only = "",
+    [switch]$SelfTest
 )
 $Bin = (Resolve-Path $Bin).Path
 $cases = Join-Path $PSScriptRoot "cases"
@@ -30,14 +42,39 @@ if (Test-Path $Out) { Remove-Item $Out -Recurse -Force }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $c90 = Join-Path $Bin "c90.exe"
 $sim = Join-Path $Bin "sim6747.exe"
-$failed = 0
+$failed = 0; $known = 0; $blocked = 0
 
 function Say([bool]$ok, [string]$what, [string]$detail = "") {
     if ($ok) { "ok    $what" } else { "FAIL  $what"; if ($detail) { "      $detail" }; $script:failed++ }
 }
 function Run([string]$exe, [string[]]$arguments) {
-    $o = & $exe @arguments 2>&1 | ForEach-Object { "$_" }
-    return @{ Code = $LASTEXITCODE; Text = ($o -join "`n") }
+    if ($exe -eq $c90) { $script:lastBuild = $arguments }     # what built the program, should it have to be built again
+    try { $o = & $exe @arguments 2>&1 | ForEach-Object { "$_" }; $code = $LASTEXITCODE }
+    catch { $o = @("$_"); $code = -998 }                      # it could not be started
+    return @{ Code = $code; Text = ($o -join "`n") }
+}
+# A program run once more when it could not be started or has gone (the antivirus), and "blocked (antivirus?)" when
+# that fails the same way.
+function Guarded([string]$file, [scriptblock]$start) {
+    for ($try = 1; ; $try++) {
+        if (-not (Test-Path $file) -and $script:lastBuild) { Run $c90 $script:lastBuild | Out-Null }
+        if (-not (Test-Path $file)) { $r = @{ Code = -997; Text = "the program has gone" } }
+        else { $r = & $start }
+        if (-not ($r.Code -eq -997 -or $r.Code -eq -998 -or ($r.Code -ne 0 -and $r.Text -match 'Access is denied'))) { return $r }
+        if ($try -ge 2) { $script:blocked++; return @{ Code = -997; Text = "blocked (antivirus?): $($r.Text)" } }
+        Start-Sleep -Seconds 2
+    }
+}
+if ($SelfTest) {
+    $w = Join-Path $Out "selftest"; New-Item -ItemType Directory -Force $w | Out-Null
+    $exe = Join-Path $w "forms.exe"
+    $b = Run $c90 @("-nologo", (Join-Path $cases "forms.c"), "-o", $exe)
+    if ($b.Code -ne 0) { "self-test: forms.c did not build: $($b.Text)"; exit 1 }
+    & icacls $exe /deny "$($env:USERNAME):(RX)" | Out-Null
+    $r = Guarded $exe { Run $exe @() }
+    & icacls $exe /remove:d "$($env:USERNAME)" | Out-Null
+    "self-test: a program locked against execution: $($r.Text.Split("`n")[0])"
+    if ($r.Text -like "blocked (antivirus?)*") { "self-test: as it should be"; exit 0 } else { "self-test: FAILED - a locked program must be blocked"; exit 1 }
 }
 function Expected([string]$name) { ((Get-Content (Join-Path $cases "$name.expected")) -join "`n").TrimEnd() }
 
@@ -47,7 +84,7 @@ foreach ($target in "windows", "tms6747") {
     $w = Join-Path $Out $target
     New-Item -ItemType Directory -Force $w | Out-Null
     function Program([string]$file) {
-        if ($target -eq "tms6747") { $r = Run $sim @("--run", $file) } else { $r = Run $file @() }
+        if ($target -eq "tms6747") { $r = Guarded $file { Run $sim @("--run", $file) } } else { $r = Guarded $file { Run $file @() } }
         return $r.Text.TrimEnd()
     }
 
@@ -109,6 +146,50 @@ foreach ($target in "windows", "tms6747") {
     # suffix
     $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "CPLUS.CPP"), "-o", (Join-Path $w "cplus.s")))
     Say ($b.Code -ne 0 -and $b.Text -match "\.CPP") "$target suffix: .CPP refused by its name" $b.Text
+
+    # audit: the full-scale audit of 2026-12-16's reproducers, as cases\audit.tsv lists them
+    $aw = Join-Path $w "audit"
+    New-Item -ItemType Directory -Force $aw | Out-Null
+    foreach ($a in @(Import-Csv (Join-Path $cases "audit.tsv") -Delimiter "`t")) {
+        if ($Only -and $a.name -notmatch $Only) { continue }
+        if (@($a.targets -split ',') -notcontains $target) { continue }
+        foreach ($lv in @($a.levels -split ',')) {
+            $what = "$target audit $($a.name) -$lv ($($a.item))"
+            $files = @($a.files -split ' ' | ForEach-Object { Join-Path $cases "audit\$_" })
+            $prog = Join-Path $aw "$($a.name)-$lv$ext"
+            $b = Run $c90 ($arch + @("-nologo", "-$lv") + $files + @("-o", $prog))
+            $stem = [IO.Path]::GetFileNameWithoutExtension(@($a.files -split " ")[0])     # the expected output is the first file's
+            $want = Join-Path $cases "audit\$stem.expected"
+            $why = ""
+            if ($b.Code -lt 0 -or $b.Code -gt 255) { $why = "c90 ended with 0x{0:X8}" -f $b.Code }
+            elseif ($a.expect -like "refused*") {
+                $re = $a.expect -replace '^refused\s*/(.*)/$', '$1'
+                if ($b.Code -eq 0) { $why = "built - it was to be refused" } elseif ($b.Text -notmatch $re) { $why = "refused without saying /$re/" }
+            } else {
+                if ($b.Code -ne 0) { $why = "not built" }
+                elseif ($a.expect -like "warned*") {
+                    foreach ($re in @(($a.expect -replace '^warned\s*', '') -split ';' | ForEach-Object { $_.Trim().Trim('/') })) {
+                        if ($b.Text -notmatch $re) { $why = "no warning saying /$re/"; break }
+                    }
+                }
+                if (-not $why -and $a.expect -eq "output" -and -not (Test-Path $want)) { $why = "no audit\$stem.expected to compare with" }
+                if (-not $why -and (Test-Path $want)) {
+                    $got = Program $prog
+                    if ($got -like "blocked (antivirus?)*") { $why = $got }
+                    elseif ($got -ne (Expected "audit\$stem")) { $why = "output differs from cl's: $(($got -split "`n")[0..2] -join ' | ')" }
+                }
+            }
+            $firstLine = (($b.Text -split "`n") | Where-Object { $_ -match 'error|warning|codegen|\^' } | Select-Object -First 1)
+            if ($why -like "blocked (antivirus?)*") { "BLOCKED $what - $why"; $script:failed++ }
+            elseif ($a.state -like "known*") {
+                if ($why) { "known $what - $($a.state -replace '^known\s*', 'until '): $why" + $(if ($firstLine) { " - $firstLine" }); $script:known++ }
+                else { "FAIL  $what - NOW PASSES: set its state in cases\audit.tsv to pass"; $script:failed++ }
+            }
+            else { Say (-not $why) $what "$why$(if ($firstLine) { " - $firstLine" })" }
+        }
+    }
 }
 
-if ($failed -eq 0) { "c90: as expected"; exit 0 } else { "c90: $failed failed"; exit 1 }
+$tail = $(if ($known) { " ($known known failing, the audit's faults not yet mended)" } else { "" })
+if ($blocked) { "$blocked program(s) blocked (antivirus?) - run again" }
+if ($failed -eq 0) { "c90: as expected$tail"; exit 0 } else { "c90: $failed failed$tail"; exit 1 }

@@ -1,0 +1,24 @@
+name	item	files	targets	levels	expect	state	note
+ll2	C2	ll2.c	windows,tms6747	O0,O2	output	pass	a long long or double stored to an element whose subscript computes in 64 bits or doubles: c90 1.19 mended the high word
+reg	C3	reg.c	windows,tms6747	O0,O2	output	pass	C names that are C6747 registers (B3, a4, b15, A0): c90 1.19 and asm6x 1.9 write them as ||a4||
+names-windows	C4	names.c	windows	O0	output	known WP2.4	words of the x64 assembler as C names (option, frame, code, str, ...) stop ml64 and GRIDE's masm
+names-tms6747	C4	names.c	tms6747	O0	output	pass	the same names on the C6747, where they are no words of asm6x
+xmm0	C4, Q3	xmm0.c	windows	O0	refused /xmm0.*register|register.*xmm0/	known WP2.4	an x64 register's name as a C name: refused with a plain message (the user's decision, Q3)
+pp1000	C6	pp1000.c	windows,tms6747	O0	refused /nested more than/	known WP2.1	1000 nested parentheses: a stack overflow with no message in 1.18; cpp11's message wanted
+bb3000	C6	bb3000.c	windows,tms6747	O0	refused /nested more than/	known WP2.1	3000 nested blocks: the same
+cc3000-windows	C6	cc3000.c	windows	O0	output	known WP2.1	a sum of 3001 terms must compile (the x64 back end overflows its stack)
+cc3000-tms6747	C6	cc3000.c	tms6747	O0	output	pass	the same sum compiles for the C6747 already
+arrow	C7	arrow.c	windows,tms6747	O0	output	known WP2.2	an array's name on the left of ->
+bfpost	C9	bfpost.c	windows,tms6747	O0	output	known WP2.2	postfix ++ and -- on a bit-field
+tagscope	C10	tagscope.c	windows,tms6747	O0	output	known WP2.1	a struct tag declared again in an inner block
+castconst	C11	castconst.c	windows,tms6747	O0	output	known WP2.1	(int)3.9 in an integer constant expression
+structmember	C12	structmember.c	windows,tms6747	O0	output	known WP2.2	a member of a struct-valued assignment or comma expression
+ifshort	C14	ifshort.c	windows,tms6747	O0	output	known WP2.1	#if 2 || 1 / 0: the operand not evaluated raises no error
+tables	C15 B	tables.c tablesmain.c	windows,tms6747	O0	output	known WP2.1	a file of tables only (TI-packages verdict fault B)
+dupmember	C15 C	dupmember.c	windows,tms6747	O0	refused /member r declared twice/	known WP2.1	two members of one name (TI-packages verdict fault C)
+stdbool	C16	stdbool.c	windows,tms6747	O0	output	known WP2.2	<stdbool.h> and <iso646.h>
+restrict	C17	restrict.c	windows,tms6747	O0	output	known WP2.1	restrict, __restrict and __restrict__ taken and ignored
+bg	C19	bg.c	tms6747	O0	output	known WP2.2	int a[20000] in a function: c90's own C6747 link gave a 16 KB stack
+intcall	C23	intcall.c	tms6747	O0	refused /entered by the hardware/	known WP2.2	a direct call of an interrupt function built and died at address 0
+warnings	C21	warnings.c	windows,tms6747	O0	warned /return/;/assignment|condition/;/1000|range/	known WP2.12	the three warnings: falling off a non-void function, = as a condition, a char initialised out of range
+trigraph	C22	trigraph.c	windows,tms6747	O0	warned /trigraph/	known WP2.1	the nine trigraphs replaced in phase 1, with a warning
