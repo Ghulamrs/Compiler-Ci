@@ -1493,7 +1493,10 @@ void X86_64Linux::emit(const Function &fn) {
 
     varGp_ = ints * 8;
     varFp_ = 48 + sses * 16;
-    varOverflow_ = abi_.positional ? 16 + ints * 8 : stackAt;
+    // **Microsoft: every parameter has a slot, and the variadic part starts past the last** - the four
+    // registers' homes, then the parameters the caller put above them. `ints` stops at the four, so with a
+    // fifth named parameter va_start pointed at it rather than past it (vd_named_before_dots on Windows).
+    varOverflow_ = !abi_.positional ? stackAt : ints < abi_.intCount ? 16 + ints * 8 : stackAt;
 
     const Block *body = dynamic_cast<const Block *>(&fn.body());
     closingBrace_ = body != nullptr ? body->endPos() : 0;
