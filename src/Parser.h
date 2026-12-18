@@ -416,6 +416,27 @@ private:
 
     long long constantExpression(const char *what);
     bool fold(const Expr &e, long long *out, std::size_t pos) const;
+    // fold, where a division by zero or a shift out of range is no constant rather than an error: for the warnings,
+    // which look at expressions that need not be constant and must not refuse what compiles (1.25)
+    bool foldQuietly(const Expr &e, long long *out) const;
+    mutable bool foldQuiet_ = false;
+
+    // **The three warnings of 1.25** (the full-scale audit's C21; question Q12: warnings, no error recovery). None
+    // stops a build or changes the code written.
+    // (1) A function returning a value whose end control can reach: reachesEnd follows the body as a flow of
+    //     control - a return, a goto, a break, a loop that never ends and a call of exit, abort, longjmp and their
+    //     kin end a path; a label a goto names, and a case of a switch control reaches, start one again.
+    struct FlowFrame { bool isLoop; bool entered; bool broke; bool continued; };
+    struct FlowState { std::set<std::string> gotoTargets; std::vector<FlowFrame> frames; };
+    bool reachesEnd(const Stmt &s, bool in, FlowState &st) const;
+    void warnFallingOffEnd(const Stmt &body, const std::string &name, const Type *returns);
+    bool lastImplicitInt_ = false;   // the last specifiers() gave C90's implicit int (no warning for such a function)
+    // (2) A plain '=' at the top of an if, while, do or for condition, unless the condition is in a second pair of
+    //     parentheses, `if ((a = b))`, as gcc and clang take it; tokens [from, to) are the condition.
+    void warnAssignmentAsCondition(const Expr &cond, std::size_t from, std::size_t to);
+    // (3) An integer constant an initialiser gives an integer object that cannot hold it in either signedness of its
+    //     width - `char c = 1000;`, `unsigned char u = 256;` - where the value stored is not the one written.
+    void warnInitialiserRange(const Expr &value, const Type *to, std::size_t pos);
     bool foldIntegerAddress(const Expr &e, long long *out, std::size_t pos) const;
 
     void typedefFunctionSuffix(Declared &td);

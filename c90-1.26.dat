@@ -1,7 +1,7 @@
 ©2026 G. R. Akhtar - ISO C 90
-Release seal, version 1.22, sealed 18-12-2026
+Release seal, version 1.26, sealed 18-12-2026
 Written by tools/seal; check it with `tools/seal check`.
-CRC32  size  file - 55 files, seal D235C3D2
+CRC32  size  file - 55 files, seal D8C4A13B
 ------------------------------------------------------------------
 65B6BFC3      2538  lib/assert.h
 978C1DCB      1245  lib/ctype.h
@@ -21,14 +21,14 @@ F4D14491      2432  lib/stdlib.h
 D822292C      3007  lib/time.h
 8C8B02D6      1547  msvc/compat/unistd.h
 A2033F7A     19476  src/Ast.h
-41241C0A     62305  src/Driver.cpp
+DBC1BCC6     64013  src/Driver.cpp
 6E6899B5      3564  src/Driver.h
 7290BFB8      9318  src/Lexer.cpp
 779AEACA       994  src/Lexer.h
 7DBE9C6A       483  src/Name.h
-379B7C84    165280  src/Parser.cpp
-D5B3C163     20988  src/Parser.h
-1338B4FB     48414  src/Preprocessor.cpp
+0BD1473B    175422  src/Parser.cpp
+745BDD43     22869  src/Parser.h
+4ADAD4A0     50414  src/Preprocessor.cpp
 9D30EB7E      3501  src/Preprocessor.h
 D006E993      8039  src/Source.cpp
 B6F20AB1      1387  src/Source.h
@@ -38,10 +38,10 @@ D64F61F5     35763  src/backend/Arm64Darwin.cpp
 D656912C      4102  src/backend/Arm64Darwin.h
 292E5E11      3681  src/backend/Backend.cpp
 69A1FBE7      1568  src/backend/Backend.h
-FB555466     18587  src/backend/CodeView.cpp
+96486E75     18652  src/backend/CodeView.cpp
 E4C13E59      1925  src/backend/CodeView.h
 012CC373     15085  src/backend/Dwarf.cpp
-513ADC39      1373  src/backend/Dwarf.h
+CB70E6C3      1487  src/backend/Dwarf.h
 D9441896     38705  src/backend/Masm.cpp
 C1513C33      4520  src/backend/Masm.h
 1E20846B     20259  src/backend/MasmReservedWords.inc
@@ -49,11 +49,11 @@ B7B54FCF     63705  src/backend/Optimizer.cpp
 F0EDE2CA      8795  src/backend/Optimizer.h
 6E10DFEC      7435  src/backend/Spelling.cpp
 A16EF97F      8322  src/backend/Spelling.h
-2AE36E9B     72786  src/backend/Tms6747.cpp
-F7F64D66      7860  src/backend/Tms6747.h
-2D68C398      6347  src/backend/Walker.cpp
-B6C965E7      3476  src/backend/Walker.h
-17CB9A10     61336  src/backend/X86_64Linux.cpp
+69748C87     74396  src/backend/Tms6747.cpp
+457A7191      8161  src/backend/Tms6747.h
+4725D5F2      6833  src/backend/Walker.cpp
+364F5816      3957  src/backend/Walker.h
+A8ECA2F7     61792  src/backend/X86_64Linux.cpp
 36F5CE93      6825  src/backend/X86_64Linux.h
 CCC64C6F      3555  src/backend/X86_64Windows.cpp
 3C4167CA      1346  src/backend/X86_64Windows.h

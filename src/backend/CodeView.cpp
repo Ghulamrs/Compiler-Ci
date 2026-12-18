@@ -434,7 +434,7 @@ void writeFunction(Records &r, const DwarfFunction &f, int id, Types &types) {
     r.begin(f.external ? kSGProc32 : kSLProc32);
     line(o, "  .long 0, 0, 0");
     line(o, "  .long " + f.codeEnd + "-" + f.symbol);
-    line(o, "  .long " + f.prologEnd + "-" + f.symbol);
+    line(o, "  .long " + (f.bodyStart.empty() ? f.prologEnd : f.bodyStart) + "-" + f.symbol);     // DbgStart (1.23, D6)
     line(o, "  .long " + f.codeEnd + "-" + f.symbol);
     num(o, "  .long", type);
     line(o, "  .secrel32 " + f.symbol);

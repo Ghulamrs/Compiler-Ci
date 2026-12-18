@@ -51,6 +51,12 @@ protected:
     // Whether the walk goes through the optimizer (-O1 and above): -g then adds no instruction of its own.
     virtual bool optimizing() const { return false; }
     void markClosingBrace(const Stmt &body);
+    // Whether a loop's branch back has a line of its own (1.24, the full-scale audit's D10): the body's closing
+    // brace, or the loop's own line when the body is one statement - so the code after an `if`'s end label that
+    // only goes back to the condition is not the `if` body's last line. The C6747's DWARF rows; CodeView has
+    // marksClosingBrace.
+    virtual bool marksBackEdge() const { return false; }
+    void markBackEdge(const Stmt &body, std::size_t loopPos);
 
     virtual void defineLabel(const std::string &l) = 0;
     // TI's asm statement (1.12): a line of the assembly as the program wrote it. The parser takes it for the C6747

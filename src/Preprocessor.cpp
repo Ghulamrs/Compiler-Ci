@@ -49,27 +49,67 @@ std::vector<std::string> splitLines(const std::string &text) {
 // **Trigraphs** (1.20, C22; C90 5.1.1.2 phase 1, 5.2.1.1): the nine ??x sequences are replaced before anything else,
 // a ??/ at a line's end splicing the next line as a backslash does. How many were replaced, and the first one's line (from 1)
 // and column, for the one warning a file gets - Microsoft's cl does not replace them unless asked (/Zc:trigraphs).
+// 1.26: one in a comment is replaced as well but not counted - `// if required(??)` is a comment either way, and
+// TI's cl6x (8.2.2, 8.3.13, 8.5.0) replaces them all without a word - save a ??/ that ends a // comment's line, which
+// splices the next line into the comment. The counted ones are those in code, strings and character constants.
 int replaceTrigraphs(std::string &text, int *firstLine, std::size_t *firstColumn) {
     static const char from[] = "=(/)'<!>-", to[] = "#[\\]^{|}~";
-    int count = 0, line = 1;
-    std::size_t lineStart = 0;
+    enum { Code, String, Char, Block, Line } state = Code;
+    int count = 0, replaced = 0, line = 1;
+    std::size_t lineStart = 0, blockFrom = 0;
+    bool escaped = false;
     std::string out;
     out.reserve(text.size());
     for (std::size_t i = 0; i < text.size(); i++) {
-        const char c = text[i];
+        char c = text[i];
         if (c == '\n') { line++; lineStart = i + 1; }
+        bool counted = false;
         if (c == '?' && i + 2 < text.size() && text[i + 1] == '?') {
             const char *k = std::strchr(from, text[i + 2]);
             if (k != nullptr && text[i + 2] != '\0') {
-                if (count++ == 0) { *firstLine = line; *firstColumn = i - lineStart; }
-                out += to[k - from];
+                c = to[k - from];
+                replaced++;
+                if (state == Line) {
+                    std::size_t j = i + 3;
+                    if (j < text.size() && text[j] == '\r') j++;
+                    counted = c == '\\' && j < text.size() && text[j] == '\n';
+                } else {
+                    counted = state != Block;
+                }
+                if (counted && count++ == 0) { *firstLine = line; *firstColumn = i - lineStart; }
                 i += 2;
-                continue;
             }
+        }
+        // where the text now is, from the characters as replaced: a backslash keeps the next character in a string or
+        // a character constant, and a backslash before a line's end keeps a // comment going
+        const char before = out.empty() ? '\0' : out.back();
+        switch (state) {
+        case Code:
+            if (c == '"') state = String;
+            else if (c == '\'') state = Char;
+            else if (c == '/' && before == '/') state = Line;
+            else if (c == '*' && before == '/') { state = Block; blockFrom = out.size(); }
+            break;
+        case String:
+        case Char:
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == (state == String ? '"' : '\'') || c == '\n') state = Code;
+            break;
+        case Block:
+            if (c == '/' && before == '*' && out.size() > blockFrom + 1) state = Code;
+            break;
+        case Line:
+            if (c == '\n') {
+                std::size_t b = out.size();
+                if (b > 0 && out[b - 1] == '\r') b--;
+                if (b == 0 || out[b - 1] != '\\') state = Code;
+            }
+            break;
         }
         out += c;
     }
-    if (count != 0) text.swap(out);
+    if (replaced != 0) text.swap(out);
     return count;
 }
 

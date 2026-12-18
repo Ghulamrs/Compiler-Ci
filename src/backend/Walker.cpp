@@ -20,6 +20,12 @@ void Walker::markClosingBrace(const Stmt &body) {
     if (const Block *b = dynamic_cast<const Block *>(&body)) markLine(b->endPos());
 }
 
+void Walker::markBackEdge(const Stmt &body, std::size_t loopPos) {
+    if (!marksBackEdge() || lines_ == nullptr) return;
+    const Block *b = dynamic_cast<const Block *>(&body);
+    markLine(b != nullptr && b->endPos() != 0 ? b->endPos() : loopPos);
+}
+
 std::size_t Walker::openingBrace(std::size_t pos) const {
     if (lines_ == nullptr) return pos;
     const std::string &text = lines_->text();
@@ -112,6 +118,7 @@ void Walker::visit(const While &n) {
     branchIfZero(label("end", id));
     n.body().accept(*this);
     markClosingBrace(n.body());
+    markBackEdge(n.body(), n.pos());
     jump(label("begin", id));
     defineLabel(label("end", id));
     jumps_.pop_back();
@@ -143,7 +150,7 @@ void Walker::visit(const For &n) {
     if (n.step()) {
         markLine(n);
         n.step()->accept(*this);
-    }
+    } else markBackEdge(n.body(), n.pos());
     jump(label("begin", id));
     defineLabel(label("end", id));
     closeBlock(n.scope());
@@ -159,6 +166,8 @@ void Walker::visit(const DoWhile &n) {
     defineLabel(label("begin", id));
     n.body().accept(*this);
     defineLabel(label("step", id));
+    // the condition after the body's `}`, on its line: `} while (c);`
+    if (dynamic_cast<const Block *>(&n.body()) != nullptr) markBackEdge(n.body(), 0);
     genTruth(n.cond());
     branchIfNotZero(label("begin", id));
     defineLabel(label("end", id));

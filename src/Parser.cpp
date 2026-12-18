@@ -365,6 +365,7 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
     Qualifiers discard;
     if (quals == nullptr) quals = &discard;
     lastEnum_ = -1;
+    lastImplicitInt_ = false;
 
     for (;;) {
         if (consume("static"))  { *storage = StorageStatic; continue; }
@@ -473,6 +474,7 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
         (implicitIntAllowed_ && ((peek().kind == TokenKind::Ident && findTypedef(peek().text) == nullptr) ||
                                  peek().is("*") || peek().is("(")))) {
         src_.warn(start, "this declaration has no type - C90 reads it as 'int', as TI's compilers do; write the type");
+        lastImplicitInt_ = true;
         return types_.get(Kind::Int);
     }
     src_.fail(start, "expected a type");
@@ -1425,6 +1427,7 @@ void Parser::initStore(const std::string &name, std::vector<InitStep> &path,
     ExprPtr target = targetFor(name, path);
     const Type *to = target->type();
     checkAssignable(*value, to, pos, "'" + name + "'");
+    warnInitialiserRange(*value, to, pos);
     ExprPtr a(new Assign(std::move(target), convert(std::move(value), to)));
     a->setType(to);
     out.push_back(StmtPtr(new ExprStmt(std::move(a))));
@@ -1814,6 +1817,7 @@ void Parser::flattenScalar(const Type *type, Init &in, int base,
     if (!fold(*value, &v, in.pos))
         src_.fail(in.pos, "expected a constant initialiser, and this is not an "
                           "integer constant expression");
+    warnInitialiserRange(*value, type, in.pos);
     if (type->isInteger()) v = narrowTo(v, type);
     out.push_back(GlobalPiece{ base, type->size(target_), v, std::string() });
 }
@@ -2922,7 +2926,11 @@ StmtPtr Parser::forStatement() {
     }
 
     ExprPtr cond;
-    if (!peek().is(";")) cond = decay(expr());
+    if (!peek().is(";")) {
+        const std::size_t from = at_;
+        cond = decay(expr());
+        warnAssignmentAsCondition(*cond, from, at_);
+    }
     expect(";");
 
     ExprPtr step;
@@ -3017,8 +3025,10 @@ bool Parser::fold(const Expr &e, long long *out, std::size_t pos) const {
         case BinOp::Mul: *out = static_cast<long long>(ul * ur); return true;
         case BinOp::Div:
         case BinOp::Mod:
-            if (r == 0)
+            if (r == 0) {
+                if (foldQuiet_) return false;
                 src_.fail(pos, "division by zero in a constant expression");
+            }
             if (!uns && ul == (1ULL << 63) && r == -1) {
                 *out = (b->op() == BinOp::Div) ? l : 0;
                 return true;
@@ -3030,8 +3040,10 @@ bool Parser::fold(const Expr &e, long long *out, std::size_t pos) const {
             return true;
         case BinOp::Shl:
         case BinOp::Shr:
-            if (r < 0 || r >= 64)
+            if (r < 0 || r >= 64) {
+                if (foldQuiet_) return false;
                 src_.fail(pos, "shift count out of range in a constant expression");
+            }
             if (b->op() == BinOp::Shl) *out = static_cast<long long>(ul << r);
             else *out = uns ? static_cast<long long>(ul >> r) : (l >> r);
             return true;
@@ -3060,6 +3072,167 @@ long long Parser::narrowTo(long long v, const Type *t) const {
     unsigned long long kept = static_cast<unsigned long long>(v) & mask;
     if (t->isSigned(target_) && (kept & (1ULL << (bits - 1)))) kept |= ~mask;
     return static_cast<long long>(kept);
+}
+
+bool Parser::foldQuietly(const Expr &e, long long *out) const {
+    const bool was = foldQuiet_;
+    foldQuiet_ = true;
+    const bool ok = fold(e, out, 0);
+    foldQuiet_ = was;
+    return ok;
+}
+
+// **The three warnings of 1.25** (the full-scale audit's C21, the mending plan's WP2.12). Each is said as the other
+// warnings are, `file:line:col: warning: ...` with the line and a caret; the build goes on and the code is the same.
+
+// A call that does not come back: the C library's and Windows's that end the program or jump away. A function of the
+// program's own that never returns is not known here, and a call of it ends no path.
+static bool neverReturns(const Expr &e) {
+    if (const Cast *c = dynamic_cast<const Cast *>(&e)) return neverReturns(c->value());
+    if (const Comma *c = dynamic_cast<const Comma *>(&e)) return neverReturns(c->left()) || neverReturns(c->right());
+    const Call *call = dynamic_cast<const Call *>(&e);
+    if (call == nullptr || call->callee() != nullptr) return false;
+    static const char *const kNoReturn[] = { "exit", "_exit", "_Exit", "abort", "quick_exit", "longjmp", "_longjmp",
+                                             "siglongjmp", "ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA",
+                                             "FatalAppExitW" };
+    for (const char *n : kNoReturn)
+        if (call->name() == n) return true;
+    return false;
+}
+
+// Whether control can come out of the end of s, entered when `in` says it can be. A label a goto names and a case of
+// a switch that is entered can be reached whatever came before them; a loop's condition that is a constant decides
+// whether it ends. It says "can" when it does not know - an unknown condition goes both ways.
+bool Parser::reachesEnd(const Stmt &s, bool in, FlowState &st) const {
+    if (dynamic_cast<const Return *>(&s) || dynamic_cast<const Goto *>(&s)) return false;
+    if (const Block *b = dynamic_cast<const Block *>(&s)) {
+        bool at = in;
+        for (const StmtPtr &x : b->body()) at = reachesEnd(*x, at, st);
+        return at;
+    }
+    if (const ExprStmt *e = dynamic_cast<const ExprStmt *>(&s)) return in && !neverReturns(e->expr());
+    if (const Label *l = dynamic_cast<const Label *>(&s))
+        return reachesEnd(l->body(), in || st.gotoTargets.count(l->name()) != 0, st);
+    if (const Case *c = dynamic_cast<const Case *>(&s)) {
+        bool entered = in;
+        for (std::size_t k = st.frames.size(); k-- > 0;)
+            if (!st.frames[k].isLoop) { entered = entered || st.frames[k].entered; break; }
+        return reachesEnd(c->body(), entered, st);
+    }
+    if (dynamic_cast<const Break *>(&s)) {
+        if (in && !st.frames.empty()) st.frames.back().broke = true;
+        return false;
+    }
+    if (dynamic_cast<const Continue *>(&s)) {
+        if (in)
+            for (std::size_t k = st.frames.size(); k-- > 0;)
+                if (st.frames[k].isLoop) { st.frames[k].continued = true; break; }
+        return false;
+    }
+    // what a condition may be: true, false, or either when it is not a constant
+    auto mayBe = [this](const Expr *cond, bool *maybeTrue, bool *maybeFalse) {
+        long long v;
+        if (cond == nullptr) { *maybeTrue = true; *maybeFalse = false; return; }    // for (;;)
+        if (foldQuietly(*cond, &v)) { *maybeTrue = v != 0; *maybeFalse = v == 0; return; }
+        *maybeTrue = *maybeFalse = true;
+    };
+    bool t, f;
+    if (const If *i = dynamic_cast<const If *>(&s)) {
+        mayBe(&i->cond(), &t, &f);
+        const bool thenEnd = reachesEnd(i->thenArm(), in && t, st);
+        const bool elseEnd = i->elseArm() ? reachesEnd(*i->elseArm(), in && f, st) : (in && f);
+        return thenEnd || elseEnd;
+    }
+    if (const While *w = dynamic_cast<const While *>(&s)) {
+        mayBe(&w->cond(), &t, &f);
+        st.frames.push_back(FlowFrame{ true, in, false, false });
+        const bool bodyEnd = reachesEnd(w->body(), in && t, st);
+        const FlowFrame fr = st.frames.back();
+        st.frames.pop_back();
+        return ((in || bodyEnd || fr.continued) && f) || fr.broke;
+    }
+    if (const For *o = dynamic_cast<const For *>(&s)) {
+        const bool start = o->init() ? reachesEnd(*o->init(), in, st) : in;
+        mayBe(o->cond(), &t, &f);
+        st.frames.push_back(FlowFrame{ true, start, false, false });
+        const bool bodyEnd = reachesEnd(o->body(), start && t, st);
+        const FlowFrame fr = st.frames.back();
+        st.frames.pop_back();
+        return ((start || bodyEnd || fr.continued) && f) || fr.broke;
+    }
+    if (const DoWhile *d = dynamic_cast<const DoWhile *>(&s)) {
+        mayBe(&d->cond(), &t, &f);
+        st.frames.push_back(FlowFrame{ true, in, false, false });
+        const bool bodyEnd = reachesEnd(d->body(), in, st);
+        const FlowFrame fr = st.frames.back();
+        st.frames.pop_back();
+        return ((bodyEnd || fr.continued) && f) || fr.broke;
+    }
+    if (const Switch *w = dynamic_cast<const Switch *>(&s)) {
+        st.frames.push_back(FlowFrame{ false, in, false, false });
+        const bool bodyEnd = reachesEnd(w->body(), false, st);     // the body is entered at its cases alone
+        const FlowFrame fr = st.frames.back();
+        st.frames.pop_back();
+        return bodyEnd || fr.broke || (in && w->defaultCase() == nullptr);
+    }
+    return in;      // an asm statement
+}
+
+void Parser::warnFallingOffEnd(const Stmt &body, const std::string &name, const Type *returns) {
+    if (returns->isVoid()) return;
+    const Block *b = dynamic_cast<const Block *>(&body);
+    if (b == nullptr) return;
+    FlowState st;
+    for (const LabelDef &g : gotos_) st.gotoTargets.insert(g.name);
+    if (!reachesEnd(*b, true, st)) return;
+    src_.warn(b->endPos(), "control can reach the end of '" + name + "', which returns '" + returns->describe() +
+                           "', with no 'return' - its caller then gets a value C90 leaves undefined (c90's code "
+                           "returns 0)");
+}
+
+void Parser::warnAssignmentAsCondition(const Expr &cond, std::size_t from, std::size_t to) {
+    if (dynamic_cast<const Assign *>(&cond) == nullptr) return;     // `a += b` is an Assign too, told apart below
+    // the condition's own operator is the first assignment operator outside parentheses and brackets: assignment
+    // groups to the right, so `a = b = 2` is a = (b = 2). The whole condition in a second pair of parentheses -
+    // `if ((a = b))` - has none there, which says the assignment is meant.
+    static const char *const kAssignOps[] = { "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=" };
+    int depth = 0;
+    for (std::size_t k = from; k < to && k < tokens_.size(); k++) {
+        const Token &t = tokens_[k];
+        if (t.kind != TokenKind::Punct) continue;
+        if (t.is("(") || t.is("[")) { depth++; continue; }
+        if (t.is(")") || t.is("]")) { depth--; continue; }
+        if (depth != 0) continue;
+        bool isAssign = false;
+        for (const char *op : kAssignOps) if (t.is(op)) { isAssign = true; break; }
+        if (!isAssign) continue;
+        if (t.is("="))
+            src_.warn(t.pos, "'=' assigns, and the condition tests the value assigned - if a comparison was meant, "
+                             "write '=='; if the assignment is meant, put it in parentheses of its own: if ((a = b))");
+        return;
+    }
+}
+
+void Parser::warnInitialiserRange(const Expr &value, const Type *to, std::size_t pos) {
+    const Type *from = value.type();
+    if (from == nullptr || !to->isInteger() || !from->isInteger()) return;
+    const int bits = to->size(target_) * 8;
+    if (bits >= 64) return;
+    long long v;
+    if (!foldQuietly(value, &v)) return;
+    v = narrowTo(v, from);                  // the constant as its own type holds it: ~0u is 4294967295
+    const bool unsigned64 = !from->isSigned(target_) && from->size(target_) * 8 >= 64;
+    const unsigned long long top = (1ULL << bits) - 1;
+    // out of range for both signednesses of the width: `char c = 255;` and `unsigned char u = -1;` keep their bits
+    const bool out = unsigned64 ? static_cast<unsigned long long>(v) > top
+                                : (v < -static_cast<long long>(1ULL << (bits - 1)) || v > static_cast<long long>(top));
+    if (!out) return;
+    const std::string written = unsigned64 ? std::to_string(static_cast<unsigned long long>(v)) : std::to_string(v);
+    const std::string range = to->isSigned(target_)
+        ? std::to_string(-static_cast<long long>(1ULL << (bits - 1))) + " to " + std::to_string((1LL << (bits - 1)) - 1)
+        : "0 to " + std::to_string(top);
+    src_.warn(pos, "the constant " + written + " does not fit in '" + to->describe() + "', which holds " + range +
+                   " - it is stored as " + std::to_string(narrowTo(v, to)));
 }
 
 StmtPtr Parser::switchStatement() {
@@ -3279,7 +3452,9 @@ StmtPtr Parser::statementBody() {
     }
     if (consume("if")) {
         expect("(");
+        const std::size_t from = at_;
         ExprPtr cond = decay(expr());
+        warnAssignmentAsCondition(*cond, from, at_);
         expect(")");
         StmtPtr thenArm = statement();
         StmtPtr elseArm;
@@ -3288,7 +3463,9 @@ StmtPtr Parser::statementBody() {
     }
     if (consume("while")) {
         expect("(");
+        const std::size_t from = at_;
         ExprPtr cond = decay(expr());
+        warnAssignmentAsCondition(*cond, from, at_);
         expect(")");
         loopDepth_++;
         StmtPtr body = statement();
@@ -3304,7 +3481,9 @@ StmtPtr Parser::statementBody() {
         loopDepth_--;
         expect("while");
         expect("(");
+        const std::size_t from = at_;
         ExprPtr cond = decay(expr());
+        warnAssignmentAsCondition(*cond, from, at_);
         expect(")");
         expect(";");
         return StmtPtr(new DoWhile(std::move(body), std::move(cond)));
@@ -3470,6 +3649,9 @@ void Parser::topLevel(Program &program) {
     // rather than beside scopeStarts_.clear() below, because the typedef branch returns before
     // reaching it - and a mark left by the previous function would then let a file-scope duplicate through silently.
     typedefStarts_.clear();
+    // A ';' on its own at file scope (1.26) - what an empty macro leaves of `INIT(T, v, { 0.0 });` - is passed over,
+    // as TI's cl6x (8.2.2, 8.3.13, 8.5.0), Microsoft's cl and gcc pass it over; it was "expected a type"
+    if (consume(";")) return;
     if (asmHere()) {                        // TI's asm statement at file scope (1.12)
         program.fileAsm.push_back(asmStatement());
         return;
@@ -3485,6 +3667,7 @@ void Parser::topLevel(Program &program) {
     inlineAllowed_ = true;
     implicitIntAllowed_ = true;
     const Type *base = specifiers(&sc, &quals);
+    const bool implicitInt = lastImplicitInt_;
     implicitIntAllowed_ = false;
     inlineAllowed_ = false;
     const bool isInline = sawInline_;
@@ -3710,6 +3893,10 @@ void Parser::topLevel(Program &program) {
     const std::size_t bodyFrom = at_;
     StmtPtr body = block();
     const bool touches = touchesVolatile(bodyFrom, at_);
+    // 1.25 (C21): control reaching the end of a function that returns a value. Not main, whose end returns 0 (C99,
+    // and what c90 writes for every function), nor a function of C90's implicit int, which old code writes for one
+    // that returns nothing - TI's cl6x and gcc say nothing of either.
+    if (!implicitInt && d.name != "main") warnFallingOffEnd(*body, d.name, d.type);
     resolveGotos();
     variadicBody_ = false;
 

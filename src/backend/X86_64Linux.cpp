@@ -1483,6 +1483,13 @@ void X86_64Linux::emit(const Function &fn) {
         }
         storeAt(ps[i].type, ps[i].offset);
     }
+    // **DbgStart: after the parameters are stored** (1.23, the full-scale audit's D6) - where gride-dbg stops for the
+    // function's first line, so a one-line function's stop reads its parameters. Before, the prologue's end, where
+    // the slots still held what was there.
+    if (lineSource() != nullptr && abi_.positional) {
+        dwarfFns_.back().bodyStart = ".Lfunc.body." + fn.name();
+        a_->blockLabel(dwarfFns_.back().bodyStart);
+    }
 
     varGp_ = ints * 8;
     varFp_ = 48 + sses * 16;

@@ -49,6 +49,15 @@
 #             Q3: the names of the other register families - k1, ymm2, cr0, zmm31, xmm16, dr7, mm1, tmm0, bnd1 - and
 #             tr3, which is no word of ml64's and builds as the ordinary name it is,
 #             defined in one file and used in another, through both assemblers (asmwordsreg2a.c, asmwordsreg2b.c)
+#   warnings25  c90 1.25's three warnings (mending plan WP2.12, the audit's C21), at -O0 and -O2: each line of
+#             warnings25.c marked "warns" gets its warning - control reaching the end of a function that returns a
+#             value, a plain '=' as a condition, a constant its initialiser's object cannot hold - and no other line
+#             any; warnings25clean.c, what looks like them (an endless loop, exit, abort, longjmp, a goto, a switch
+#             with a default, doubled parentheses, +=, 255 into char, a cast, main, implicit int), none; both as cl's
+#   trigraph26  c90 1.26: trigraphs in comments are replaced but draw no warning (trigraph26.c, the user's
+#             `// count down timer if required(??)` among them); a ??/ ending a // comment's line still does, and the
+#             next line is the comment's (trigraph26splice.c prints 1, as C90 and TI's cl6x have it; cl prints 2)
+#   semicolon26  c90 1.26: a ';' on its own at file scope - what an empty macro leaves of `INIT_STRA(...);` - built
 # A program that cannot be started ("Access is denied" - the machine's antivirus) or that has gone after its build is
 # built and run once more; if that fails the same way it is reported "blocked (antivirus?)", not as a wrong output
 # (the audit, C27). -SelfTest proves it: a program locked against execution must come out blocked.
@@ -164,6 +173,17 @@ foreach ($target in "windows", "tms6747") {
         Say ($b.Text -match "9 trigraphs in this file") "$target frontend20 $($lv): the trigraphs said" $b.Text
         if ($b.Code -eq 0) { $got = Program (Join-Path $w "frontend20$lv$ext"); Say ($got -eq (Expected "frontend20")) "$target frontend20 $($lv): as cl's" "got: $got" }
     }
+    # trigraph26 (c90 1.26): trigraphs in comments replaced without a warning; a ??/ ending a // comment's line warned
+    $b = Run $c90 ($arch + @("-nologo", (Join-Path $cases "trigraph26.c"), "-o", (Join-Path $w "trigraph26$ext")))
+    Say ($b.Code -eq 0 -and $b.Text -notmatch "trigraph") "$target trigraph26: those in comments not warned" $b.Text
+    if ($b.Code -eq 0) { $got = Program (Join-Path $w "trigraph26$ext"); Say ($got -eq (Expected "trigraph26")) "$target trigraph26: as cl's" "got: $got" }
+    $b = Run $c90 ($arch + @("-nologo", (Join-Path $cases "trigraph26splice.c"), "-o", (Join-Path $w "trigraph26splice$ext")))
+    Say ($b.Code -eq 0 -and $b.Text -match "1 trigraph in this file") "$target trigraph26splice: a ??/ ending a // line warned" $b.Text
+    if ($b.Code -eq 0) { $got = Program (Join-Path $w "trigraph26splice$ext"); Say ($got -eq (Expected "trigraph26splice")) "$target trigraph26splice: the next line in the comment" "got: $got" }
+    # semicolon26 (c90 1.26): a ';' on its own at file scope passed over
+    $b = Run $c90 ($arch + @("-nologo", (Join-Path $cases "semicolon26.c"), "-o", (Join-Path $w "semicolon26$ext")))
+    Say ($b.Code -eq 0) "$target semicolon26: a ';' alone at file scope built" $b.Text
+    if ($b.Code -eq 0) { $got = Program (Join-Path $w "semicolon26$ext"); Say ($got -eq (Expected "semicolon26")) "$target semicolon26: as cl's" "got: $got" }
     $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "frontend20bad.c"), "-o", (Join-Path $w "frontend20bad.s")))
     Say ($b.Code -ne 0 -and $b.Text -match "member 'r' is declared twice in struct S") "$target frontend20: a member declared twice refused" $b.Text
     $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "frontend20if.c"), "-o", (Join-Path $w "frontend20if.s")))
@@ -282,6 +302,24 @@ foreach ($target in "windows", "tms6747") {
             }
         }
     }
+    # warnings25, at both levels: each line of warnings25.c marked "warns" gets its warning and no other line any of the
+    # three; warnings25clean.c, what looks like them, none; both programs as cl's
+    $kinds = "control can reach the end of|'=' assigns, and the condition|the constant -?\d+ does not fit in '"
+    $marked = @(Select-String -Path (Join-Path $cases "warnings25.c") -Pattern '/\* warns \*/' | ForEach-Object { $_.LineNumber })
+    foreach ($lv in "-O0", "-O2") {
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "warnings25.c"), "-o", (Join-Path $w "warnings25$lv$ext")))
+        Say ($b.Code -eq 0) "$target warnings25 $($lv): built" $b.Text
+        $said = @(($b.Text -split "`n") | Where-Object { $_ -match "warnings25\.c:\d+:\d+: warning: ($kinds)" } |
+                  ForEach-Object { [int]($_ -replace '^.*warnings25\.c:(\d+):.*$', '$1') })
+        Say ((($marked | Sort-Object) -join ',') -eq (($said | Sort-Object) -join ',')) "$target warnings25 $($lv): the $($marked.Count) lines marked warned, and no other" "marked: $($marked -join ','); warned: $($said -join ',')"
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "warnings25$lv$ext"); Say ($got -eq (Expected "warnings25")) "$target warnings25 $($lv): as cl's" "got: $got" }
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "warnings25clean.c"), "-o", (Join-Path $w "warnings25clean$lv$ext")))
+        Say ($b.Code -eq 0) "$target warnings25clean $($lv): built" $b.Text
+        $wrong = @(($b.Text -split "`n") | Where-Object { $_ -match "warning: ($kinds)" })
+        Say ($wrong.Count -eq 0) "$target warnings25clean $($lv): none of the three warnings" ($wrong -join "`n")
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "warnings25clean$lv$ext"); Say ($got -eq (Expected "warnings25clean")) "$target warnings25clean $($lv): as cl's" "got: $got" }
+    }
+
     # suffix
     $b = Run $c90 ($arch + @("-nologo", "-S", (Join-Path $cases "CPLUS.CPP"), "-o", (Join-Path $w "cplus.s")))
     Say ($b.Code -ne 0 -and $b.Text -match "\.CPP") "$target suffix: .CPP refused by its name" $b.Text

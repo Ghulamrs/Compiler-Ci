@@ -1287,6 +1287,28 @@ bool Tms6747::declaresAnything(const Function &fn, int scope) const {
     return false;
 }
 
+// -g (1.24, the full-scale audit's D11): every object the file defines at file scope - extern or static - as a
+// DW_TAG_variable outside any subprogram, located at its symbol, so the debugger prints and watches it as a
+// local; after the functions, so no subprogram is open. A function's static is tagged in its function
+// (emitScope) and not again here.
+void Tms6747::emitGlobalVariables(const Program &program) {
+    if (lineSource() == nullptr) return;
+    std::vector<std::string> inFunctions;
+    for (const Function &fn : program.functions)
+        for (const Local &l : fn.locals()) if (!l.staticName.empty()) inFunctions.push_back(l.staticName);
+    std::ostringstream o;
+    for (const Global &g : program.globals) {
+        if (g.type == nullptr || g.type->isFunction() || g.name.empty() || g.name.find_first_of("$.") != std::string::npos) continue;
+        bool local = false;
+        for (const std::string &s : inFunctions) if (s == g.name) local = true;
+        if (local) continue;
+        o << "\t.dwtag\tDW_TAG_variable, DW_AT_name(\"" << g.name << "\"), DW_AT_type(\"" << debugName(g.type)
+          << "\"), DW_AT_location[DW_OP_addr " << symName(g.name) << "]\n";
+        noteType(g.type);
+    }
+    file_ += o.str();
+}
+
 // A type and every type it is made of, each once: an array's element, a member's type, what a pointer points to.
 void Tms6747::noteType(const Type *t) {
     if (t == nullptr || t->isFunction() || t->isVoid()) return;
@@ -1390,6 +1412,10 @@ void Tms6747::emitFunction(const Function &fn) {
     if (lineSource() != nullptr) resetBlocks(fn.blocks());
     // The body goes first, into its own text, because what it does decides the prologue: B3 saved for a call, A10/B10/A12/B12 for one past six arguments.
     fn.body().accept(*this);
+    // -g (1.24, D10): the closing brace has a line of its own, as cl6x writes it, so the code after the last
+    // statement - an `if` that was not taken, the epilogue - is not the last statement's line
+    if (lineSource() != nullptr)
+        if (const Block *b = dynamic_cast<const Block *>(&fn.body())) markLine(b->endPos());
     // Falling off the end returns 0 - main's C99 meaning, and what the other
     // backends do for every function - or the result pointer for a struct.
     if (sretSlot_ != 0) { localAddr(sretSlot_, "A4"); out_ << "\tLDW\t*A4, A4\n\tNOP\t4\n"; }
@@ -1477,6 +1503,7 @@ void Tms6747::run(const Program &program) {
         file_ += "\t.text\n__cregister_get_" + r + ":\n\tMVC\t" + r + ", B4\n\tB\tB3\n\tMV\tB4, A4\n\tNOP\t4\n";
     for (const std::string &r : program.cregisterSets)
         file_ += "\t.text\n__cregister_set_" + r + ":\n\tMV\tA4, B4\n\tB\tB3\n\tMVC\tB4, " + r + "\n\tNOP\t4\n";
+    emitGlobalVariables(program);
     emitTypes();
     // The personality routine the index entries name by number, which the
     // linker cannot otherwise see them need.

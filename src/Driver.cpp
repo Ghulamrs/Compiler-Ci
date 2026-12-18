@@ -169,7 +169,23 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // are refused by name (question Q3: refused at first were all but the general and segment registers', `k1`, `ymm2`,
 // `cr0` as well; the user decided on 2026-12-17 that those build). cases\asmwords*.c. (Corrected the same day after
 // Fable 5.2's review, docs\reviews\mending-2026-12\WP2.4-fable-review.md.)
-const char *cc1Version() { return "1.22"; }
+// 1.24 (2026-12-18, the mending plan's WP2.6, items D10 and D11 of the audit), the C6747's -g only: a loop's branch
+// back has a .dwpsn of its own - the body's closing brace, or the loop's line when the body is one statement - and
+// so has a function's closing brace, as cl6x writes it, so a step over an `if` that was not taken no longer shows
+// the `if` body's last line (D10); every file-scope and static object is a DW_TAG_variable at its symbol, outside
+// any subprogram, so sim6747 and vm6747 print and watch it (D11).
+// 1.25 (2026-12-18, the mending plan's WP2.12, item C21 of the audit; question Q12: the warnings, no error recovery):
+// three warnings, none of which stops a build or changes the code - control reaching the end of a function that
+// returns a value (not main, nor a function of implicit int; a return, a goto, a break, an endless loop and a call of
+// exit, abort or longjmp end a path), a plain '=' as an if, while, do or for condition unless it is in parentheses of
+// its own, and an integer constant an initialiser gives an object too narrow for it in either signedness
+// (`char c = 1000;`). cases\audit\warnings.c, warnings-clean.c.
+// 1.26 (2026-12-18, the user's report of `// count down timer if required(??)`): a trigraph in a comment is still
+// replaced, as C90 5.1.1.2 asks and TI's cl6x does, but no longer draws the file's trigraph warning - save a ??/ that
+// ends a // comment's line, which carries the next line into the comment. cases\trigraph26*.c. And a ';' on its own
+// at file scope - `INIT_STRA(TESTER, test, { 0.0 });` with an empty INIT_STRA - is passed over, as TI's cl6x, cl and
+// gcc pass it over; it was "expected a type". cases\semicolon26.c.
+const char *cc1Version() { return "1.26"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
