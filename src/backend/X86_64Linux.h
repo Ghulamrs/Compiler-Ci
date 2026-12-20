@@ -7,6 +7,7 @@
 #include "Walker.h"
 
 #include <iosfwd>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -74,6 +75,7 @@ protected:
     // when asked: at -O0 the walker speaks to the spelling directly.
     bool optimizing() const override { return a_ == &opt_; }
     void setOptimize(int level) override {
+        optLevel_ = level;
         if (level < 1) return;
         opt_.wrap(a_, level);
         a_ = &opt_;
@@ -94,6 +96,17 @@ private:
     const Abi &abi_;
     int depth_ = 0;
     std::string returnLabel_;
+    // **A small leaf walked in place of its call at -O2**: its locals sit below the caller's frame, at inlineBase_
+    // further down, its parameters are stored there from the arguments, and its return jumps to a label after it.
+    int optLevel_ = 0;
+    std::map<std::string, const Function *> bodies_;
+    mutable std::map<const Function *, bool> inlinable_;
+    int inlineBase_ = 0;
+    int inlineAt_ = 0;     // where the caller's frame ends: the leaf's frame starts there
+    bool inPlace_ = false;
+    bool inlinable(const Function &fn) const;
+    const Function *inlineTarget(const Call &n) const;
+    void walkInPlace(const Call &n, const Function &fn);
     void emitLoc(int file, int line, int column) override { a_->location(file, line, column); }
     void defineLabel(const std::string &l) override;
     void defineBlockLabel(const std::string &l) override { a_->blockLabel(l); }
