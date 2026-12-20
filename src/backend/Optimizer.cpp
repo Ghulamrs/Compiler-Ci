@@ -787,6 +787,7 @@ void Optimizer::optimize() {
         if (fuseLeas())       { changed = true; compact(); analyse(); }
         if (sinkFrameLeas())  { changed = true; compact(); analyse(); }
         if (pairStack())      { changed = true; compact(); analyse(); }
+        if (pairStackF())     { changed = true; compact(); analyse(); }
         if (retargetDefs())   { changed = true; compact(); analyse(); }
         if (renameThroughPair()) { changed = true; compact(); analyse(); }
         if (foldCompareBranch()) { changed = true; compact(); analyse(); }
@@ -839,6 +840,23 @@ void Optimizer::peephole() {
     kept.clear();
     kept.reserve(run_.size());
     for (IrIns &i : run_) {
+        // **The same two for a double**: `movsd %xmmA, %xmmA` and `movapd %xmmA, %xmmA` do nothing, and
+        // `movsd %xmmA, m ; movsd m, %xmmA` reloads what xmmA still holds - only its upper half, which no scalar
+        // instruction reads, differs (Vincenty.c, 2026-12-20).
+        if ((i.m == "movsd" || i.m == "movapd") && i.operands == 2 && i.a.kind == Op::Reg &&
+            i.b.kind == Op::Reg && i.a.text == i.b.text && i.a.text.compare(0, 4, "%xmm") == 0) {
+            removed_++;
+            dropMarks(i);
+            continue;
+        }
+        if (i.m == "movsd" && i.operands == 2 && i.a.kind == Op::Mem && i.b.kind == Op::Reg && !kept.empty()) {
+            const IrIns &p = kept.back();
+            if (p.m == "movsd" && p.operands == 2 && p.a.kind == Op::Reg && p.a.text == i.b.text && p.b.same(i.a)) {
+                removed_++;
+                dropMarks(i);
+                continue;
+            }
+        }
         // mov %r, %r: a 64-bit self-move does nothing.
         if (isMov64(i) && i.a.kind == Op::Reg && i.b.kind == Op::Reg &&
             i.a.text == i.b.text && is64Gpr(i.a.text)) {
@@ -1140,6 +1158,87 @@ bool Optimizer::pairStack() {
             touched |= s.use | s.def | s.part;
             if ((s.def | s.part) & bit(x)) xChanged = true;
         }
+    }
+    return changed;
+}
+
+// **A double pushed and popped back**: `sub $8,%rsp ; movsd %xmmX,(%rsp)` and later `movsd (%rsp),%xmmY ;
+// add $8,%rsp`, with nothing between that touches rsp. The value goes to a register instead: Y itself when nothing
+// between touches it, X when nothing writes it, else a spare of xmm2-xmm5 - volatile on both ABIs. Pairs are matched
+// innermost first, so a nested expression empties from the inside out in one pass (Vincenty.c had 371, 2026-12-20).
+static bool isRspImm8(const IrIns &x, const char *m) {
+    return x.m == m && x.operands == 2 && x.a.kind == Op::Imm && x.b.kind == Op::Reg && x.b.text == "%rsp" &&
+           (x.a.text == "8" || (x.a.immNumeric && !x.a.immNeg && x.a.uimm == 8));
+}
+static bool isTopSlot(const IrOp &o) { return o.kind == Op::Mem && o.text == "%rsp" && (!o.hasDisp || o.disp == 0); }
+static int xmmOf(const IrOp &o) {
+    int w;
+    const int r = o.kind == Op::Reg ? regLookup(o.text, w) : -1;
+    return r >= 16 && r < 32 ? r : -1;
+}
+
+bool Optimizer::pairStackF() {
+    const std::size_t n = run_.size();
+    auto next = [&](std::size_t i) { for (i++; i < n && run_[i].dead; i++) {} return i; };
+    struct Pair { std::size_t sub, store, load, add; };
+    std::vector<Pair> pairs;
+    std::vector<std::pair<std::size_t, std::size_t>> open;
+    for (std::size_t i = 0; i < n; i++) {
+        IrIns &x = run_[i];
+        if (x.dead) continue;
+        const std::size_t j = next(i);
+        if (isRspImm8(x, "sub") && j < n && run_[j].m == "movsd" && run_[j].operands == 2 &&
+            xmmOf(run_[j].a) >= 0 && isTopSlot(run_[j].b)) {
+            open.push_back({ i, j });
+            i = j;
+            continue;
+        }
+        if (x.m == "movsd" && x.operands == 2 && isTopSlot(x.a) && xmmOf(x.b) >= 0 && j < n &&
+            isRspImm8(run_[j], "add") && !open.empty()) {
+            pairs.push_back({ open.back().first, open.back().second, i, j });
+            open.pop_back();
+            i = j;
+            continue;
+        }
+        if (x.sem.cls == IrSem::Unknown || ((x.sem.use | x.sem.def | x.sem.part) & bit(kRsp))) open.clear();
+    }
+    bool changed = false;
+    for (const Pair &p : pairs) {
+        IrIns &st = run_[p.store], &ld = run_[p.load];
+        const int X = xmmOf(st.a), Y = xmmOf(ld.b);
+        unsigned touched = 0;
+        bool ok = true;
+        for (std::size_t k = p.store + 1; k < p.load && ok; k++) {
+            const IrIns &x = run_[k];
+            if (x.dead) continue;
+            if (x.sem.cls == IrSem::Unknown || ((x.sem.use | x.sem.def | x.sem.part) & bit(kRsp))) ok = false;
+            touched |= x.sem.use | x.sem.def | x.sem.part;
+        }
+        if (!ok) continue;
+        bool xChanged = false;
+        for (std::size_t k = p.store + 1; k < p.load; k++)
+            if (!run_[k].dead && ((run_[k].sem.def | run_[k].sem.part) & bit(X))) xChanged = true;
+        auto move = [&](IrIns &x, const IrOp &from, const IrOp &to) {
+            x.m = "movapd"; x.operands = 2; x.a = from; x.b = to; refresh(x);
+        };
+        const IrOp xo = st.a, yo = ld.b;
+        if (Y == X && !xChanged) {
+            st.dead = ld.dead = true; removed_ += 4;
+        } else if (!xChanged) {
+            move(ld, xo, yo); st.dead = true; removed_ += 3;
+        } else if (!(touched & bit(Y))) {
+            move(st, xo, yo); ld.dead = true; removed_ += 3;
+        } else {
+            int z = -1;
+            for (int r = 18; r <= 21 && z < 0; r++)
+                if (!(touched & bit(r)) && !(liveOut_[p.store] & bit(r)) && r != X && r != Y) z = r;
+            if (z < 0) continue;
+            IrOp zo = yo;
+            zo.text = "%xmm" + std::to_string(z - 16);
+            move(st, xo, zo); move(ld, zo, yo); removed_ += 2;
+        }
+        run_[p.sub].dead = run_[p.add].dead = true;
+        changed = true;
     }
     return changed;
 }

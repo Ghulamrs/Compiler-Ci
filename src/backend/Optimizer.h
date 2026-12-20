@@ -200,6 +200,7 @@ private:
     bool fuseLeas();
     bool sinkFrameLeas();
     bool pairStack();
+    bool pairStackF();
     bool retargetDefs();
     bool renameThroughPair();
     bool foldCompareBranch();
