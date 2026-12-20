@@ -203,6 +203,7 @@ const Rule kRules[] = {
 
     { "movsd", "movsd", 8 }, { "movss", "movss", 4 },
     { "movapd", "movapd", 0 }, { "movaps", "movaps", 0 },
+    { "sqrtsd", "sqrtsd", 0 }, { "andpd", "andpd", 0 },          // sqrt and fabs as instructions (2026-12-20)
     { "movd", "movd", 0 },
     { "addsd", "addsd", 0 }, { "subsd", "subsd", 0 },
     { "mulsd", "mulsd", 0 }, { "divsd", "divsd", 0 },

@@ -107,6 +107,8 @@ private:
     bool inlinable(const Function &fn) const;
     const Function *inlineTarget(const Call &n) const;
     void walkInPlace(const Call &n, const Function &fn);
+    // fabs and sqrt of a double as instructions at -O1 and -O2 (the library's own, not one the unit defines).
+    bool mathInPlace(const Call &n);
     void emitLoc(int file, int line, int column) override { a_->location(file, line, column); }
     void defineLabel(const std::string &l) override;
     void defineBlockLabel(const std::string &l) override { a_->blockLabel(l); }

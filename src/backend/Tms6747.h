@@ -8,6 +8,7 @@
 #include "Walker.h"
 
 #include <iosfwd>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -44,6 +45,8 @@ public:
     void run(const Program &program) override;
     // -O1 and above: each function's code through cpp11's C6000 scheduler (C6xSched.cpp, compiled in from its folder).
     void setOptimize(int level) override { optimize_ = level; }
+    bool absInPlace(const Call &n);
+    std::set<std::string> defined_;   // the functions this unit defines
     void emitLoc(int file, int line, int column) override;
 
     void visit(const Num &) override;

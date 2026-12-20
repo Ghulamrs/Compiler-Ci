@@ -889,8 +889,21 @@ void Tms6747::genAlloca(const Call &n) {
 // A call under the C6000 EABI: arguments left to right into A4, B4, A6, B6, A8, B8, A10, B10,
 // A12, B12, the eleventh onward above the reserved word at *B15, B3 built by hand, five NOPs
 // after the branch, the result in A4. A variadic callee's last named argument and everything after it go on the stack so va_start can step from one to the next.
+// **abs and labs as one ABS**, as cl6x writes them, when optimizing and the unit defines neither: int and long are
+// 32 bits here, and ABS of INT_MIN saturates where C leaves it undefined.
+bool Tms6747::absInPlace(const Call &n) {
+    if (optimize_ <= 0 || n.callee() != nullptr || n.args().size() != 1) return false;
+    if ((n.name() != "abs" && n.name() != "labs") || defined_.count(n.name()) != 0) return false;
+    const Type *a = n.args()[0]->type();
+    if (!a->isInteger() || !a->isSigned(target_) || a->size(target_) != 4 || n.type()->size(target_) != 4) return false;
+    n.args()[0]->accept(*this);
+    out_ << "\tABS\tA4, A4\n";
+    return true;
+}
+
 void Tms6747::visit(const Call &n) {
     if (n.isAlloca()) { genAlloca(n); return; }
+    if (absInPlace(n)) return;
     const std::vector<ExprPtr> &args = n.args();
     bool pair = inPair(n.type());
     bool sret = n.type()->isStructOrUnion() && !pair;
@@ -1495,6 +1508,7 @@ void Tms6747::run(const Program &program) {
     emitData(program);
     file_ += out_.str();
     out_.str(std::string());
+    for (const Function &fn : program.functions) defined_.insert(fn.name());
     for (const Function &fn : program.functions) emitFunction(fn);
     // TI's __cregister (1.11): the control registers the file reads and writes, a routine of one MVC for each. A
     // read lands in B4 - MVC out of a control register is the B side's - and is in A4 when the branch is taken; a

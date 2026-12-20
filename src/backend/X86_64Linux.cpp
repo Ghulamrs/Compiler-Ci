@@ -1088,8 +1088,58 @@ void X86_64Linux::walkInPlace(const Call &n, const Function &fn) {
     if (!n.type()->isVoid() && !n.type()->isFloating()) canonicalise(n.type());
 }
 
+// **fabs is one `andpd`, sqrt one `sqrtsd`**, as gcc and cl write them: fabs clears the sign bit, which is all
+// the library's does. sqrt keeps C's EDOM - only a NaN result, an argument below zero or a NaN, goes to the
+// library's sqrt, which sets errno and answers the same NaN (Vincenty.c, 2026-12-20).
+bool X86_64Linux::mathInPlace(const Call &n) {
+    if (!optimizing() || n.callee() != nullptr || n.args().size() != 1) return false;
+    const bool isFabs = n.name() == "fabs", isSqrt = n.name() == "sqrt";
+    const bool isAbs = n.name() == "abs" || n.name() == "labs";
+    if ((!isFabs && !isSqrt && !isAbs) || bodies_.count(n.name()) != 0) return false;
+    const Type *a = n.args()[0]->type();
+    // **abs and labs are four instructions, no branch**: the sign spread over a register, xored in and taken off.
+    if (isAbs) {
+        const int size = a->size(target_);
+        if (!a->isInteger() || !a->isSigned(target_) || (size != 4 && size != 8) || n.type()->size(target_) != size)
+            return false;
+        n.args()[0]->accept(*this);
+        const char *v = size == 8 ? "%rax" : "%eax", *s = size == 8 ? "%rcx" : "%ecx";
+        a_->ins("mov", reg(v), reg(s));
+        a_->ins("sar", imm(size * 8 - 1), reg(s));
+        a_->ins("xor", reg(s), reg(v));
+        a_->ins("sub", reg(s), reg(v));
+        canonicalise(n.type());
+        return true;
+    }
+    if (isX87(a) || isX87(n.type()) || genKind(a) != Kind::Double || genKind(n.type()) != Kind::Double)
+        return false;
+    n.args()[0]->accept(*this);
+    if (isFabs) {
+        a_->ins("movabs", imm(0x7fffffffffffffffLL), reg("%rax"));
+        a_->ins("movq", reg("%rax"), reg("%xmm1"));
+        a_->ins("andpd", reg("%xmm1"), reg("%xmm0"));
+        return true;
+    }
+    const std::string done = label("sqrt", nextLabel());
+    a_->ins("sqrtsd", reg("%xmm0"), reg("%xmm1"));
+    a_->ins("ucomisd", reg("%xmm1"), reg("%xmm1"));
+    a_->ins("jnp", lbl(done));
+    const int shadowSlots = abi_.shadowBytes / 8;
+    const int pad = (depth_ + shadowSlots) % 2 != 0 ? 1 : 0;
+    const int below = (pad + shadowSlots) * 8;
+    if (below > 0) a_->ins("sub", imm(below), reg("%rsp"));
+    a_->ins("mov", imm(0), reg("%rax"));
+    a_->ins("call", lbl(n.name()));
+    if (below > 0) a_->ins("add", imm(below), reg("%rsp"));
+    a_->ins("movapd", reg("%xmm0"), reg("%xmm1"));
+    a_->defLabel(done);
+    a_->ins("movapd", reg("%xmm1"), reg("%xmm0"));
+    return true;
+}
+
 void X86_64Linux::visit(const Call &n) {
     if (n.isAlloca()) { genAlloca(n); return; }
+    if (mathInPlace(n)) return;
     if (const Function *body = inlineTarget(n)) { walkInPlace(n, *body); return; }
     std::vector<std::vector<bool> > isSse;
     std::vector<std::vector<int> > slot;
