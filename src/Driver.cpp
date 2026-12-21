@@ -185,10 +185,15 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // ends a // comment's line, which carries the next line into the comment. cases\trigraph26*.c. And a ';' on its own
 // at file scope - `INIT_STRA(TESTER, test, { 0.0 });` with an empty INIT_STRA - is passed over, as TI's cl6x, cl and
 // gcc pass it over; it was "expected a type". cases\semicolon26.c.
-// 1.27 (2026-12-18, this repository): the trigraph warning's text spells ??/ and ??( with an escaped '?', so a
-// compiler with trigraphs on - clang and g++ under -std=c++14 - reads the message as cl does; it had stopped the
-// Mac build under -Werror. The message itself is unchanged.
-const char *cc1Version() { return "1.27"; }
+// 1.28 (2026-12-21): the speed round of Compiler-Ci c9c9c2f (2026-12-20), merged from GRIDE1's source 4ba67ec: a
+// double pushed and popped back kept in a register, a small leaf walked in place at -O2 without -g, fabs, sqrt, abs and
+// labs as instructions (ABS on the C6747). And va_start after five or more named parameters on Windows, which had
+// pointed at the fifth instead of past the last. A leaf holding a switch, walked in place twice in one function, names its
+// case labels by the walk (Walker::caseLabel): the merge's own, cases\frontend20.c. The warning on a
+// C library function called undeclared names its header, memcpy's <string.h> (cases\header28.c). A qualifier after the name of a typedef, a struct or an
+// enum is taken (Count const n), and a leaf walked in place inside a function that returns a struct returns for itself
+// (cases\audit\leaf_in_struct_return.c, leaves_in_place.c). 1.27 is passed over: GRIDE1 numbers another change with it.
+const char *cc1Version() { return "1.28"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }

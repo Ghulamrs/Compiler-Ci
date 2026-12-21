@@ -1,5 +1,6 @@
 #include "Parser.h"
 #include "Source.h"
+#include "../../C++Optimize/src/CLibraryHeader.h"
 
 #include <climits>
 #include <cmath>
@@ -408,15 +409,24 @@ const Type *Parser::specifiers(StorageClass *storage, Qualifiers *quals) {
         break;
     }
 
-    if (peek().is("struct")) { at_++; return structOrUnionSpecifier(Kind::Struct); }
-    if (peek().is("union"))  { at_++; return structOrUnionSpecifier(Kind::Union); }
-    if (peek().is("enum"))   { at_++; return enumSpecifier(); }
+    // The specifiers may stand in any order (C90 6.5), so a qualifier may follow the type: `Handler volatile h`,
+    // `struct S const s`. Until 1.28 that was taken after int and its like only, and refused here ("expected a name").
+    auto qualifiersAfter = [&](const Type *t) {
+        for (;;) {
+            if (consume("const"))    { quals->isConst = true; continue; }
+            if (consume("volatile")) { quals->isVolatile = true; continue; }
+            return t;
+        }
+    };
+    if (peek().is("struct")) { at_++; return qualifiersAfter(structOrUnionSpecifier(Kind::Struct)); }
+    if (peek().is("union"))  { at_++; return qualifiersAfter(structOrUnionSpecifier(Kind::Union)); }
+    if (peek().is("enum"))   { at_++; return qualifiersAfter(enumSpecifier()); }
     if (peek().kind == TokenKind::Ident) {
         if (const Type *t = findTypedef(peek().text)) {
             auto named = typedefEnums_.find(peek().text);
             lastEnum_ = named == typedefEnums_.end() ? -1 : named->second;
             at_++;
-            return t;
+            return qualifiersAfter(t);
         }
     }
 
@@ -885,7 +895,11 @@ const Parser::Signature *Parser::findFunction(const std::string &name) const {
 const Parser::Signature &Parser::lookupFunction(const std::string &name,
                                                 std::size_t pos) const {
     if (const Signature *s = findFunction(name)) return *s;
-    src_.fail(pos, "'" + name + "' was not declared - a prototype must come first");
+    {
+        const char *h = cLibraryHeader(name);
+        src_.fail(pos, "'" + name + "' was not declared - a prototype must come first" +
+                       (h != nullptr ? "; it is the C library's: include " + std::string(h) : std::string()));
+    }
 }
 
 void Parser::blockFunctionDeclaration(const Declared &d) {
@@ -1277,9 +1291,12 @@ ExprPtr Parser::primary(Program *program) {
                         implicit.params.push_back(types_.pointerTo(p == 0 && name[0] == 'f' ? types_.voidType() : types_.charType()));
                     implicit.variadic = true;
                 } else {
+                    // A C library function's header is named: memcpy's is <string.h>
+                    const char *h = cLibraryHeader(name);
                     src_.warn(pos, "'" + name + "' is called with no declaration of it before - C90 declares it 'extern "
-                                   "int " + name + "();', and its arguments are not checked: declare it, or include its "
-                                   "header");
+                                   "int " + name + "();', and its arguments are not checked: " +
+                                   (h != nullptr ? "it is the C library's, include " + std::string(h)
+                                                 : std::string("declare it, or include its header")));
                 }
                 functions_.push_back(implicit);
             }

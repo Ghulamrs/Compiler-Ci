@@ -1070,6 +1070,10 @@ void X86_64Linux::walkInPlace(const Call &n, const Function &fn) {
     const std::string savedReturn = returnLabel_;
     const Return *savedFinal = finalReturn_;
     const Call *savedCall = finalCall_;
+    // The body's `return` is its own, a scalar: with the caller's slot left set, a leaf walked inside a function that
+    // returns a struct copied a struct from whatever rax held (1.28).
+    const int savedSret = sretSlot_;
+    sretSlot_ = 0;
     returnLabel_ = label("inline", nextLabel());
     finalReturn_ = nullptr;
     finalCall_ = nullptr;
@@ -1085,6 +1089,7 @@ void X86_64Linux::walkInPlace(const Call &n, const Function &fn) {
     returnLabel_ = savedReturn;
     finalReturn_ = savedFinal;
     finalCall_ = savedCall;
+    sretSlot_ = savedSret;
     if (!n.type()->isVoid() && !n.type()->isFloating()) canonicalise(n.type());
 }
 

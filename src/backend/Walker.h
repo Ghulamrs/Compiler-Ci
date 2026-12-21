@@ -88,6 +88,8 @@ protected:
 
 private:
     int labels_ = 0;
+    int switch_ = 0;           // the id of the walk of the switch being written: its case labels' name
+    std::string caseLabel(const Case &n) const;
     const Source *lines_ = nullptr;
     std::string compDir_;
     std::vector<DwarfBlock> blocks_;

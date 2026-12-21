@@ -180,20 +180,28 @@ void Walker::visit(const Switch &n) {
     int id = nextLabel();
 
     n.cond().accept(*this);
+    // The cases are named by this walk of the switch as well as by their own ids: a body walked in place at -O2 is
+    // walked once a call, and a second call in one function defined its case labels twice (1.28).
+    const int outer = switch_;
+    switch_ = id;
     for (const Case *c : n.cases())
-        caseBranch(c->value(), label("case", c->id()));
-    jump(n.defaultCase() ? label("default", n.defaultCase()->id())
-                         : label("end", id));
+        caseBranch(c->value(), caseLabel(*c));
+    jump(n.defaultCase() ? caseLabel(*n.defaultCase()) : label("end", id));
 
     jumps_.push_back({ label("end", id), "" });
     n.body().accept(*this);
     jumps_.pop_back();
+    switch_ = outer;
     defineLabel(label("end", id));
+}
+
+std::string Walker::caseLabel(const Case &n) const {
+    return label(n.isDefault() ? "default" : "case", switch_) + "_" + std::to_string(n.id());
 }
 
 void Walker::visit(const Case &n) {
     markLine(n);
-    defineLabel(label(n.isDefault() ? "default" : "case", n.id()));
+    defineLabel(caseLabel(n));
     n.body().accept(*this);
 }
 
