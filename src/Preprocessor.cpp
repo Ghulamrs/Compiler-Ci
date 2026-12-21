@@ -1023,8 +1023,10 @@ void Preprocessor::directive(const std::string &line, int fileIndex, int lineNo)
             warn(fileIndex, lineNo, line, nameStart, "'#pragma DATA_ALIGN' is TI's, and c90 ignores it - C90 has no "
                  "way to align an object further; build that object with cpp11 and alignas(N)");
         else if (word == "DATA_SECTION" || word == "CODE_SECTION")
-            warn(fileIndex, lineNo, line, nameStart, "'#pragma " + word + "' is TI's, and c90 ignores it - GRIDE's link "
-                 "puts every section in one memory; a board's placement needs TI's linker command file and TI's link");
+            warn(fileIndex, lineNo, line, nameStart, "'#pragma " + word + "' is TI's, and c90 ignores it - the " +
+                 (word == "DATA_SECTION" ? std::string("object stays in the section c90 gives it (.bss, .data or .const)")
+                                         : std::string("function stays in .text")) +
+                 ", which the linker command file places like any other");
         // 1.9: TI's INTERRUPT makes the function an interrupt service routine - what it uses saved, the return
         // through IRP, NRP for NMI_INTERRUPT. Read and dropped, as it was, it left an ordinary function: B B3 at its
         // end and A3, A4 and A6 written over under the interrupted code, with nothing said (the trial of
