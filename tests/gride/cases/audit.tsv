@@ -22,3 +22,6 @@ bg	C19	bg.c	tms6747	O0	output	pass	int a[20000] in a function: c90's own C6747 l
 intcall	C23	intcall.c	tms6747	O0	refused /entered by the hardware/	pass	a direct call of an interrupt function built and died at address 0
 warnings	C21	warnings.c	windows,tms6747	O0	warned /end of 'f', which returns/;/'=' assigns, and the condition/;/1000 does not fit in 'char'/	pass	the three warnings: falling off a non-void function, = as a condition, a char initialised out of range (c90 1.25, WP2.12; run-c90's warnings25 checks each line)
 trigraph	C22	trigraph.c	windows,tms6747	O0	warned /trigraph/	pass	the nine trigraphs replaced in phase 1, with a warning
+va5	-	va_named_past_four.c	windows,tms6747	O0,O2	output	pass	va_start after five or more named parameters pointed at the fifth on Windows (c90 1.28)
+va6	-	leaf_in_struct_return.c	windows,tms6747	O0,O2	output	pass	a small function called inside one that returns a struct crashed at -O2; a qualifier after a typedef name was refused (c90 1.28)
+va7	-	leaves_in_place.c	windows,tms6747	O0,O1,O2	output	pass	small functions walked in place wherever a call may stand (c90 1.28)
