@@ -193,7 +193,11 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // C library function called undeclared names its header, memcpy's <string.h> (cases\header28.c). A qualifier after the name of a typedef, a struct or an
 // enum is taken (Count const n), and a leaf walked in place inside a function that returns a struct returns for itself
 // (cases\audit\leaf_in_struct_return.c, leaves_in_place.c). 1.27 is passed over: GRIDE1 numbers another change with it.
-const char *cc1Version() { return "1.28"; }
+// 1.29 (2026-12-22, the user: selected functions placed at an address of their own): TI's #pragma CODE_SECTION(f, "sect")
+// is honoured on the C6747 - f's code goes into that section, as TI's cl6x puts it, and its unwind entry into
+// .c6xabi.exidx:<sect> - where it was ignored with a warning. A command file then places it: `.text:fast > 0xC1000000`.
+// DATA_SECTION is still ignored and said; so is CODE_SECTION on Windows. cases\pragmasection.c.
+const char *cc1Version() { return "1.29"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
@@ -1208,6 +1212,7 @@ bool Driver::compile(const Job &job) {
                   backend_->abi().homogeneousFloatAggregates);
     parser.setTi(targetIsTi());
     Program program = parser.parse();
+    program.codeSections = src.codeSections;
     auto t3 = Clock::now();
 
     bool ok = true;

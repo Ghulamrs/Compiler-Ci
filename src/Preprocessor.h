@@ -45,6 +45,7 @@ private:
     std::unordered_map<std::string, Macro> macros_;
 
     std::string out_;
+    std::map<std::string, std::string> codeSections_;    // #pragma CODE_SECTION on the C6747 (1.29): function -> section
     std::vector<std::string> files_;
     std::vector<Source::Line> lines_;
 

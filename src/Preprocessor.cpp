@@ -1022,6 +1022,31 @@ void Preprocessor::directive(const std::string &line, int fileIndex, int lineNo)
         if (word == "DATA_ALIGN")
             warn(fileIndex, lineNo, line, nameStart, "'#pragma DATA_ALIGN' is TI's, and c90 ignores it - C90 has no "
                  "way to align an object further; build that object with cpp11 and alignas(N)");
+        // 1.29: CODE_SECTION is honoured on the C6747 (the user, 2026-12-22: selected functions placed at an address of
+        // their own by the linker command file - `.text:fast > 0xC1000000`). The function's code goes into the section
+        // named, as TI's cl6x puts it there, and its unwind entry into .c6xabi.exidx:<section>, which asm6x ties to it. The
+        // form is TI's for C, (function, "section"); a function never defined in the file leaves the pragma without effect,
+        // as in TI's. Elsewhere, and DATA_SECTION everywhere, it is ignored and said, as before.
+        else if (word == "CODE_SECTION" && macros_.count("__TMS320C6X__") != 0) {
+            const std::string arg = trim(p.substr(e));
+            std::string fn, sec;
+            if (arg.size() >= 2 && arg[0] == '(' && arg[arg.size() - 1] == ')') {
+                const std::string in = arg.substr(1, arg.size() - 2);
+                const std::size_t comma = in.find(',');
+                if (comma != std::string::npos) {
+                    fn = trim(in.substr(0, comma));
+                    const std::string s = trim(in.substr(comma + 1));
+                    if (s.size() >= 2 && s[0] == '"' && s[s.size() - 1] == '"') sec = s.substr(1, s.size() - 2);
+                }
+            }
+            bool good = !fn.empty() && !(fn[0] >= '0' && fn[0] <= '9') && !sec.empty();
+            for (char c : fn) if (!identCont(c)) good = false;
+            for (char c : sec) if (c == '"' || c == '\\' || c == ' ' || c == '\t') good = false;
+            if (!good)
+                fail(fileIndex, lineNo, line, nameStart, "'#pragma CODE_SECTION' takes the function's name and the section's "
+                     "in quotes: #pragma CODE_SECTION(isr, \".text:isr\")");
+            codeSections_[fn] = sec;
+        }
         else if (word == "DATA_SECTION" || word == "CODE_SECTION")
             warn(fileIndex, lineNo, line, nameStart, "'#pragma " + word + "' is TI's, and c90 ignores it - the " +
                  (word == "DATA_SECTION" ? std::string("object stays in the section c90 gives it (.bss, .data or .const)")
@@ -1129,7 +1154,9 @@ Source Preprocessor::run() {
 
     files_.push_back(path_);
     processFile(path_, 0);
-    return Source(path_, out_, files_, lines_);
+    Source s(path_, out_, files_, lines_);
+    s.codeSections = codeSections_;
+    return s;
 }
 
 // a file found in one of the compiler's own header folders (Driver's standard ones), in any case and either slash

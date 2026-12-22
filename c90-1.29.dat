@@ -1,7 +1,7 @@
 ©2026 G. R. Akhtar - ISO C 90
-Release seal, version 1.27, sealed 18-12-2026
+Release seal, version 1.29, sealed 22-12-2026
 Written by tools/seal; check it with `tools/seal check`.
-CRC32  size  file - 55 files, seal 79C358B1
+CRC32  size  file - 55 files, seal 56A2F504
 ------------------------------------------------------------------
 65B6BFC3      2538  lib/assert.h
 978C1DCB      1245  lib/ctype.h
@@ -20,18 +20,18 @@ F4D14491      2432  lib/stdlib.h
 789D7D34      2214  lib/string.h
 D822292C      3007  lib/time.h
 8C8B02D6      1547  msvc/compat/unistd.h
-A2033F7A     19476  src/Ast.h
-40D6B445     64300  src/Driver.cpp
+CDECB3E2     19654  src/Ast.h
+027E288D     65481  src/Driver.cpp
 6E6899B5      3564  src/Driver.h
 7290BFB8      9318  src/Lexer.cpp
 779AEACA       994  src/Lexer.h
 7DBE9C6A       483  src/Name.h
-0BD1473B    175422  src/Parser.cpp
+E576F8ED    176482  src/Parser.cpp
 745BDD43     22869  src/Parser.h
-09FFA6B5     50416  src/Preprocessor.cpp
-9D30EB7E      3501  src/Preprocessor.h
+9A7A44DD     52423  src/Preprocessor.cpp
+DEA8476A      3623  src/Preprocessor.h
 D006E993      8039  src/Source.cpp
-B6F20AB1      1387  src/Source.h
+16313BE7      1691  src/Source.h
 73400E58      8879  src/Type.cpp
 E8794299      5131  src/Type.h
 D64F61F5     35763  src/backend/Arm64Darwin.cpp
@@ -42,21 +42,21 @@ D656912C      4102  src/backend/Arm64Darwin.h
 E4C13E59      1925  src/backend/CodeView.h
 012CC373     15085  src/backend/Dwarf.cpp
 CB70E6C3      1487  src/backend/Dwarf.h
-D9441896     38705  src/backend/Masm.cpp
+A53D2BAF     38816  src/backend/Masm.cpp
 C1513C33      4520  src/backend/Masm.h
 1E20846B     20259  src/backend/MasmReservedWords.inc
-B7B54FCF     63705  src/backend/Optimizer.cpp
-F0EDE2CA      8795  src/backend/Optimizer.h
+733A09CA     68528  src/backend/Optimizer.cpp
+E3F2F61D      8818  src/backend/Optimizer.h
 6E10DFEC      7435  src/backend/Spelling.cpp
 A16EF97F      8322  src/backend/Spelling.h
-69748C87     74396  src/backend/Tms6747.cpp
-457A7191      8161  src/backend/Tms6747.h
-4725D5F2      6833  src/backend/Walker.cpp
-364F5816      3957  src/backend/Walker.h
-A8ECA2F7     61792  src/backend/X86_64Linux.cpp
-36F5CE93      6825  src/backend/X86_64Linux.h
+258B5AE3     76082  src/backend/Tms6747.cpp
+CE07A673      8550  src/backend/Tms6747.h
+E61C3A0A      7185  src/backend/Walker.cpp
+CE94D2A8      4109  src/backend/Walker.h
+B126F8E6     71638  src/backend/X86_64Linux.cpp
+7F373F6E      7680  src/backend/X86_64Linux.h
 CCC64C6F      3555  src/backend/X86_64Windows.cpp
 3C4167CA      1346  src/backend/X86_64Windows.h
 38038969      1407  src/main.cpp
 ------------------------------------------------------------------
-Sealed on 18-12-2026
+Sealed on 22-12-2026

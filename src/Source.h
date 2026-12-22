@@ -1,10 +1,14 @@
 #pragma once
 
+#include <map>
 #include <string>
 #include <vector>
 
 class Source {
 public:
+    // TI's #pragma CODE_SECTION(function, "section") on the C6747 (1.29): each function the file names and the section its
+    // code goes into, as the preprocessor read them - the backend opens that section for it in place of .text.
+    std::map<std::string, std::string> codeSections;
     struct Line {
         int file;
         int line;

@@ -3,6 +3,7 @@
 #include "Type.h"
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -592,6 +593,8 @@ struct Program {
     std::set<std::string> cregisterGets, cregisterSets;
     // TI's asm statements at file scope (1.12), in the file's order: lines of the assembly, written before the code.
     std::vector<std::string> fileAsm;
+    // TI's #pragma CODE_SECTION on the C6747 (1.29): function -> the section its code goes into, else .text.
+    std::map<std::string, std::string> codeSections;
     std::vector<Function> functions;
     std::vector<Global> globals;
     std::vector<StringLit> strings;

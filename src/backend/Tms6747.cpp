@@ -1447,7 +1447,15 @@ void Tms6747::emitFunction(const Function &fn) {
     std::string params = out_.str();
     out_.str(std::string());
 
-    out_ << "\t.text\n";
+    // 1.29: a function #pragma CODE_SECTION names goes into its section, as TI's cl6x puts it, and its unwind entry
+    // into .c6xabi.exidx:<section> - asm6x ties that table to the code section its name ends with
+    std::string section = ".text";
+    if (codeSections_) {
+        const std::map<std::string, std::string>::const_iterator cs = codeSections_->find(fn.name());
+        if (cs != codeSections_->end()) section = cs->second;
+    }
+    if (section == ".text") out_ << "\t.text\n";
+    else out_ << "\t.sect\t\"" << section << "\"\n";
     // an interrupt service routine: its entry at the name, the function itself under <name>$body
     const std::string entry = fn.interrupt() != 0 ? fn.name() + "$body" : symName(fn.name());
     if (fn.interrupt() != 0) out_ << interruptEntry(symName(fn.name()), entry, fn.isStatic(), fn.interrupt() == 2);
@@ -1495,7 +1503,8 @@ void Tms6747::emitFunction(const Function &fn) {
     // TI's index entry for every function: any return address on the stack.
     char word[16];
     std::snprintf(word, sizeof word, "0x%08x", unwindWord(needFrame));
-    out_ << "\t.sect\t\".c6xabi.exidx:.text\"\n\t.align\t4\n"
+    exidxSections_.insert(section);
+    out_ << "\t.sect\t\".c6xabi.exidx:" << section << "\"\n\t.align\t4\n"
          << "\t.ulong\t$EXIDX_FUNC(" << entry << ")\n\t.ulong\t" << word << "\n\t.text\n";
 
     file_ += out_.str();
@@ -1503,6 +1512,7 @@ void Tms6747::emitFunction(const Function &fn) {
 }
 
 void Tms6747::run(const Program &program) {
+    codeSections_ = &program.codeSections;
     // TI's asm statements at file scope (1.12), in the file's order, before the data and the code
     for (const std::string &line : program.fileAsm) file_ += line + "\n";
     emitData(program);
@@ -1521,7 +1531,10 @@ void Tms6747::run(const Program &program) {
     emitTypes();
     // The personality routine the index entries name by number, which the
     // linker cannot otherwise see them need.
-    if (!program.functions.empty())
-        file_ += "\t.global\t__c6xabi_unwind_cpp_pr3\n\t.symdepend\t\"__c6xabi_unwind_cpp_pr3\", \".c6xabi.exidx:.text\"\n";
+    // 1.29: from each index table the file has - .c6xabi.exidx:.text, and one for each section #pragma CODE_SECTION opened:
+    // a file whose functions all went elsewhere has no .c6xabi.exidx:.text, and asm6x refused the line naming it
+    if (!exidxSections_.empty()) file_ += "\t.global\t__c6xabi_unwind_cpp_pr3\n";
+    for (const std::string &s : exidxSections_)
+        file_ += "\t.symdepend\t\"__c6xabi_unwind_cpp_pr3\", \".c6xabi.exidx:" + s + "\"\n";
     sink_ << tiExternals(tiSpelling(file_));
 }

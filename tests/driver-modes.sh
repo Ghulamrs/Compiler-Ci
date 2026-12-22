@@ -80,17 +80,21 @@ case "$out" in
     *) pass=$((pass+1)) ;;
 esac
 
-# TI's placement pragmas are ignored, and the warning says where the object goes instead: a project's own linker
-# command file places c90's sections, so no word of it may say every section ends up in one memory.
+# TI's placement pragmas. DATA_SECTION is ignored, and the warning says where the object goes instead: a project's own
+# linker command file places c90's sections, so no word of it may say every section ends up in one memory. CODE_SECTION
+# puts the function in the section named on the C6747 (1.29), and is ignored with a warning elsewhere.
 printf '#pragma DATA_SECTION(t, ".tdata")\nint t[4];\n#pragma CODE_SECTION(f, ".text:f")\nint f(void) { return t[0]; }\n' > "$WORK/p.c"
 msg=$("$CC1" -S "$WORK/p.c" -o "$WORK/p.s" -arch tms6747 2>&1)
-check "pragma placement warnings compile" "$?" "0"
+check "pragma placement compiles for tms6747" "$?" "0"
 case "$msg" in *"object stays in the section c90 gives it (.bss, .data or .const)"*) pass=$((pass+1)) ;;
     *) fail=$((fail+1)); echo "  FAIL DATA_SECTION's warning: $msg" ;; esac
+case "$msg" in *CODE_SECTION*|*"one memory"*) fail=$((fail+1)); echo "  FAIL tms6747 warns of CODE_SECTION: $msg" ;;
+    *) pass=$((pass+1)) ;; esac
+check "CODE_SECTION's section" "$(grep -c '\.sect.*"\.text:f"' "$WORK/p.s")" "1"
+msg=$("$CC1" -S "$WORK/p.c" -o "$WORK/p.s" -arch x86_64-windows 2>&1)
+check "pragma placement compiles for x86_64-windows" "$?" "0"
 case "$msg" in *"function stays in .text, which the linker command file places"*) pass=$((pass+1)) ;;
     *) fail=$((fail+1)); echo "  FAIL CODE_SECTION's warning: $msg" ;; esac
-case "$msg" in *"one memory"*) fail=$((fail+1)); echo "  FAIL a placement warning still says one memory" ;;
-    *) pass=$((pass+1)) ;; esac
 
 rm -rf "$WORK"
 echo ""

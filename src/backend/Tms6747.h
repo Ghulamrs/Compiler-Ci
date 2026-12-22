@@ -8,6 +8,7 @@
 #include "Walker.h"
 
 #include <iosfwd>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -47,6 +48,8 @@ public:
     void setOptimize(int level) override { optimize_ = level; }
     bool absInPlace(const Call &n);
     std::set<std::string> defined_;   // the functions this unit defines
+    const std::map<std::string, std::string> *codeSections_ = nullptr;   // #pragma CODE_SECTION (1.29): function -> section
+    std::set<std::string> exidxSections_;     // the code sections an unwind entry was written for: .text, .text:fast (1.29)
     void emitLoc(int file, int line, int column) override;
 
     void visit(const Num &) override;
