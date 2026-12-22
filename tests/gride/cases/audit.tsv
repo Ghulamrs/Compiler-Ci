@@ -25,3 +25,4 @@ trigraph	C22	trigraph.c	windows,tms6747	O0	warned /trigraph/	pass	the nine trigr
 va5	-	va_named_past_four.c	windows,tms6747	O0,O2	output	pass	va_start after five or more named parameters pointed at the fifth on Windows (c90 1.28)
 va6	-	leaf_in_struct_return.c	windows,tms6747	O0,O2	output	pass	a small function called inside one that returns a struct crashed at -O2; a qualifier after a typedef name was refused (c90 1.28)
 va7	-	leaves_in_place.c	windows,tms6747	O0,O1,O2	output	pass	small functions walked in place wherever a call may stand (c90 1.28)
+va8	-	tested_again.c	windows,tms6747	O0,O1,O2	output	pass	&& and || with an operand tested twice, used as a value: wrong on the C6747 at -O1 and -O2 (c90 1.29)
