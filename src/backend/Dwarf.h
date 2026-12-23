@@ -32,6 +32,12 @@ struct DwarfFunction {
     std::string codeEnd;
     int frameSize = 0;
     bool variadic = false;
+    // **Locals in registers** (1.30): how far below rbp's own displacements the frame's slots lie (the registers
+    // pushed under rbp), and each local a register holds for the whole function, by its slot - CodeView's S_LOCAL
+    // and S_DEFRANGE_REGISTER from the body's start to the code's end, DWARF's DW_OP_reg.
+    int frameBias = 0;
+    struct RegisterLocal { int offset; std::string reg; };
+    std::vector<RegisterLocal> registers;
 };
 
 struct DwarfGlobal {

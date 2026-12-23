@@ -352,7 +352,7 @@ void writeType(std::string &o, const Type *t, int id, Types &types,
     num(o, "  .byte", t->size(target));
 }
 
-void writeObject(std::string &o, const Local &l, Types &types,
+void writeObject(std::string &o, const DwarfFunction &f, const Local &l, Types &types,
                  const DwarfSpelling &sp) {
     if (!l.staticName.empty()) {
 
@@ -366,7 +366,19 @@ void writeObject(std::string &o, const Local &l, Types &types,
     num(o, "  .byte", l.isParam ? kAbFormalParameter : kAbVariable);
     str(o, l.name);
     typeRef(o, types.id(l.type));
-    exprLoc(o, frameLocation(l.offset));
+    // 1.30: a local kept in a register for the whole function is DW_OP_reg<n> (rax 0, rdx 1, rcx 2, rbx 3, rsi 4,
+    // rdi 5, r8 to r15 by their numbers); a slot lies under the registers pushed below rbp
+    for (const DwarfFunction::RegisterLocal &g : f.registers) {
+        if (g.offset != l.offset) continue;
+        static const char *const kNames[] = { "%rax", "%rdx", "%rcx", "%rbx", "%rsi", "%rdi", "%rbp", "%rsp",
+                                              "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15" };
+        for (int k = 0; k < 16; k++)
+            if (g.reg == kNames[k]) {
+                exprLoc(o, std::vector<unsigned char>(1, static_cast<unsigned char>(0x50 + k)));
+                return;
+            }
+    }
+    exprLoc(o, frameLocation(l.offset + f.frameBias));
 }
 
 bool declaresAnything(const DwarfFunction &f, int scope) {
@@ -385,7 +397,7 @@ void writeScope(std::string &o, const DwarfFunction &f, int scope,
     if (f.locals != nullptr)
         for (std::size_t i = 0; i < f.locals->size(); i++)
             if ((*f.locals)[i].scope == scope)
-                writeObject(o, (*f.locals)[i], types, sp);
+                writeObject(o, f, (*f.locals)[i], types, sp);
 
     for (std::size_t b = 1; b < f.blocks.size(); b++) {
         if (f.blocks[b].parent != scope) continue;

@@ -3,6 +3,8 @@
 // The TMS320C6747 (C674x, C6000 family) VLIW DSP, as a code-generation target: C6000 assembly
 // text only (-S), a stack-machine over A4, serial - one instruction per execute packet, no || -
 // with every delay slot filled by NOP. Correct, not fast; the ABI as emitted is in VM6747/TMS6747.md, "The c90 backend's header".
+// Under -O (1.30) the locals of a word or less live in registers (planRegisters) and `p[i]` is one operand, and that
+// text goes through cpp11's scheduler, which packs it in parallel and at -O2 pipelines its counted loops.
 
 #include "Backend.h"
 #include "Walker.h"
@@ -161,4 +163,34 @@ private:
     void emitGlobalVariables(const Program &program);
     // -g (1.24, D10): a loop's branch back carries a line of its own
     bool marksBackEdge() const override { return true; }
+    // (optimizing() stays false here: the scheduler turns a loop round itself, and pipelines the one block it makes)
+
+    // **1.30: locals in registers.** A local of a word or less whose address nothing takes lives in a register
+    // from the function's first instruction to its last: A10-A13 and B10-B13, which a function must hand back as
+    // it got them and which are saved with the frame, and in a function that calls nothing A16-A23 and B16-B23,
+    // which cost nothing. The address of a global array a loop names is kept the same way.
+    std::map<int, std::string> regOf_;                // a local's frame offset -> its register
+    std::map<std::string, std::string> globalReg_;    // a global array -> the register its address is in
+    std::set<std::string> varRegs_;                   // every register so used
+    bool leafRegs_ = false;                           // A16-B23 among them: right only if the body calls nothing
+    void planRegisters(const Function &fn, bool leaf);
+    const char *regFor(const Expr &e) const;          // the register of a local so kept, or null
+    const char *leafReg(const Expr &e) const;         // the register that already holds e's value, or null
+    // 1.31: a local of two words - a double, a long long - lives in an aligned pair of those registers, A11:A10
+    bool wideLeaf(const Expr &e) const;               // a 64-bit operand that needs no working out: such a local, a constant
+    void wideLeafInto(const Expr &e, const char *reg);   // it into reg and the register above it
+    // 1.31, calls: the saved registers no local took hold an operand across a call in the other operand, where it
+    // was pushed and popped; and a function that calls keeps the word a callee writes at *B15 in its frame, so no
+    // call opens and closes an area of its own unless it passes arguments on the stack.
+    std::vector<std::string> heldFree_;               // the registers free to hold an operand, the next one last
+    std::set<std::string> heldUsed_;                  // those the body took: saved with the frame
+    bool fixedCallArea_ = false;
+    // and one of them keeps the return address: `B B3` waited five cycles for B3 to be read back from the frame, and
+    // waits one for `MV R, B3`. B3 is still stored in the frame, where the unwinder looks for it.
+    std::string returnReg_;
+    void planHeld(const Function &fn);
+    bool smallConst(const Expr &e, long long &v) const;
+    std::string aSide(const char *reg, const char *scratch);   // reg if it is an A register, else a copy in scratch
+    bool operandAt(const Expr &pointer, const Type *t, bool store, std::string &operand);
+    void loadAt(const Type *t, const std::string &operand);
 };

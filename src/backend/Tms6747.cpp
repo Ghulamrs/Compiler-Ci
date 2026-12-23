@@ -5,6 +5,7 @@
 #include "../Ast.h"
 #include "../../../C++Optimize/src/optimizer/C6xSched.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,8 @@
 #include <vector>
 
 static int align8(int n) { return (n + 7) / 8 * 8; }
+// The register above one: A11 for A10, the high word of the pair A11:A10.
+static std::string hiOf(const char *reg) { return std::string(1, reg[0]) + std::to_string(std::atoi(reg + 1) + 1); }
 
 // ---- the target: sizes for a 32-bit C6000 (EABI) -------------------------
 int Tms6747Target::sizeOf(Kind k) const {
@@ -319,6 +322,8 @@ void Tms6747::fpConst(const Type *t, double v, const char *reg) {
 void Tms6747::genAddr(const Expr &e) {
     if (const Var *v = dynamic_cast<const Var *>(&e)) {
         if (v->isLocal()) { localAddr(v->offset(), "A4"); return; }
+        const std::map<std::string, std::string>::const_iterator g = globalReg_.find(v->name());
+        if (g != globalReg_.end()) { out_ << "\tMV\t" << g->second << ", A4\n"; return; }   // loaded at the entry (1.30)
         movSym("A4", v->name());    // a global, or a function
         return;
     }
@@ -456,6 +461,19 @@ void Tms6747::isZero(const Type *t) {
     }
 }
 void Tms6747::genTruth(const Expr &e) {
+    // 1.30, under -O: a comparison of words, && and || and ! are 0 or 1 as they stand
+    if (optimize_ > 0) {
+        bool truth = false;
+        if (const Binary *b = dynamic_cast<const Binary *>(&e)) {
+            const BinOp op = b->op();
+            if (op == BinOp::LAnd || op == BinOp::LOr) truth = true;
+            else if (op == BinOp::Eq || op == BinOp::Ne || op == BinOp::Lt || op == BinOp::Gt || op == BinOp::Le || op == BinOp::Ge)
+                truth = b->lhs().type() != nullptr && !b->lhs().type()->isFloating() && !isWide(b->lhs().type());
+        } else if (const Unary *u = dynamic_cast<const Unary *>(&e)) {
+            truth = u->op() == '!';
+        }
+        if (truth) { e.accept(*this); return; }
+    }
     e.accept(*this);
     isZero(e.type());
     out_ << "\tXOR\t1, A4, A4\n";  // A4 = (value != 0) ? 1 : 0
@@ -467,7 +485,207 @@ void Tms6747::visit(const Num &n) {
     movImm("A4", n.value());
     if (isWide(n.type())) movImm("A5", n.value() >> 32);
 }
-void Tms6747::visit(const Var &n) { genAddr(n); load(n.type()); }
+void Tms6747::visit(const Var &n) {
+    if (const char *r = regFor(n)) {
+        out_ << "\tMV\t" << r << ", A4\n";
+        if (isWide(n.type())) out_ << "\tMV\t" << hiOf(r) << ", A5\n";     // 1.31: a pair
+        return;
+    }
+    genAddr(n);
+    load(n.type());
+}
+
+// ---- 1.30: locals in registers -------------------------------------------
+const char *Tms6747::regFor(const Expr &e) const {
+    if (regOf_.empty()) return nullptr;
+    const Var *v = dynamic_cast<const Var *>(&e);
+    if (v == nullptr || !v->isLocal()) return nullptr;
+    const std::map<int, std::string>::const_iterator it = regOf_.find(v->offset());
+    return it == regOf_.end() ? nullptr : it->second.c_str();
+}
+
+// **Which locals, and where.** Those LocalScan found used as plain values - never by address - of a word or less: an
+// int, a pointer, a float, and a char or short, which the register holds extended as the accumulator would. The most
+// used first (a use in a loop counts eight times one outside it). Not in a function that touches volatile storage, is
+// variadic, has an asm statement or calls setjmp - there every local stays in memory, as before.
+// A function with more than six parameters, or a call that passes more than six arguments, has A10, B10, A12 and B12
+// for those arguments, so it keeps to the other registers.
+void Tms6747::planRegisters(const Function &fn, bool leaf) {
+    regOf_.clear();
+    globalReg_.clear();
+    varRegs_.clear();
+    leafRegs_ = false;
+    if (optimize_ <= 0 || fn.touchesVolatile() || fn.isVariadic() || fn.hasAsm()) return;
+    LocalScan scan(target_);
+    scan.scan(fn);
+    if (scan.returnsTwice) return;
+    std::vector<const char *> pool;
+    static const char *const kLeaf[] = { "A16", "A17", "A18", "A19", "A20", "A21", "A22", "A23",
+                                         "B16", "B17", "B18", "B19", "B20", "B21", "B22", "B23" };
+    static const char *const kSaved[] = { "A10", "A11", "A12", "A13", "B10", "B11", "B12", "B13" };
+    const bool leafPool = leaf && !scan.hasCall;
+    if (leafPool) for (const char *r : kLeaf) pool.push_back(r);
+    if (fn.params().size() <= 6 && scan.maxArgs <= 6) for (const char *r : kSaved) pool.push_back(r);
+    if (pool.empty()) return;
+
+    std::vector<std::pair<long, int> > order;      // (-weight, the local's offset, or -1 - a global's number)
+    for (std::map<int, LocalUse>::const_iterator it = scan.slots.begin(); it != scan.slots.end(); ++it) {
+        const LocalUse &u = it->second;
+        if (u.addressed || u.weight < 2) continue;
+        if (u.size != 1 && u.size != 2 && u.size != 4 && u.size != 8) continue;
+        if (u.size == 8 && u.pointer) continue;
+        order.push_back(std::make_pair(-u.weight, it->first));
+    }
+    // A global array's address too. (1.30 kept this to -O1: the pipeliner told two arrays apart by the names it saw
+    // in the loop's own preheader. 1.31: it reads a register whose one value in the function is a symbol's address
+    // as that symbol, so the address is made once, at the entry, at -O2 as well - a store's with it, which the
+    // scheduler had left inside the loop.)
+    std::vector<std::string> globals;
+    for (std::map<std::string, long>::const_iterator it = scan.globalArrays.begin(); it != scan.globalArrays.end(); ++it) {
+        if (it->second < 8) continue;
+        order.push_back(std::make_pair(-it->second, -1 - static_cast<int>(globals.size())));
+        globals.push_back(it->first);
+    }
+    std::sort(order.begin(), order.end());
+    // 1.31: a double or a long long takes an aligned pair - the pool is pairs, the even register first - and a word
+    // the free half of a pair already broken, so that pairs are left for those.
+    std::vector<bool> taken(pool.size(), false);
+    for (std::size_t k = 0; k < order.size(); k++) {
+        const bool wide = order[k].second >= 0 && scan.slots[order[k].second].size == 8;
+        std::size_t at = pool.size();
+        if (wide) {
+            for (std::size_t i = 0; i + 1 < pool.size() && at == pool.size(); i += 2) if (!taken[i] && !taken[i + 1]) at = i;
+        } else {
+            for (std::size_t i = 0; i < pool.size() && at == pool.size(); i++) if (!taken[i] && taken[i ^ 1]) at = i;
+            for (std::size_t i = 0; i < pool.size() && at == pool.size(); i++) if (!taken[i]) at = i;
+        }
+        if (at == pool.size()) continue;
+        taken[at] = true;
+        varRegs_.insert(pool[at]);
+        if (wide) { taken[at + 1] = true; varRegs_.insert(pool[at + 1]); }
+        if (order[k].second < 0) globalReg_[globals[static_cast<std::size_t>(-1 - order[k].second)]] = pool[at];
+        else                     regOf_[order[k].second] = pool[at];
+        if (leafPool && at < sizeof kLeaf / sizeof kLeaf[0]) leafRegs_ = true;
+    }
+}
+
+// **The register that already holds an expression's value**: a local kept in one, the address of a global array kept
+// in one, and either under a conversion that changes no bit - to a word-wide integer or pointer from an integer or
+// pointer no wider, since every register holds its value extended to the word.
+const char *Tms6747::leafReg(const Expr &e) const {
+    if (optimize_ <= 0 || e.type() == nullptr) return nullptr;
+    const Expr *x = &e;
+    while (const Cast *c = dynamic_cast<const Cast *>(x)) {
+        const Type *to = c->type(), *from = c->value().type();
+        if (to == nullptr || from == nullptr || to->isFloating() || from->isFloating()) return nullptr;
+        if (!(to->isInteger() || to->isPointer()) || to->size(target_) != 4) return nullptr;
+        if (from->isArray()) { x = &c->value(); break; }
+        if (!(from->isInteger() || from->isPointer()) || from->size(target_) > 4) return nullptr;
+        x = &c->value();
+    }
+    const Var *v = dynamic_cast<const Var *>(x);
+    if (v == nullptr || v->type() == nullptr) return nullptr;
+    if (v->isLocal()) return v->type()->isArray() || v->type()->isStructOrUnion() || isWide(v->type()) ? nullptr : regFor(*v);
+    if (!v->type()->isArray()) return nullptr;
+    const std::map<std::string, std::string>::const_iterator g = globalReg_.find(v->name());
+    return g == globalReg_.end() ? nullptr : g->second.c_str();
+}
+
+// **A 64-bit operand that needs no working out** (1.31): a double or long long local kept in a register pair, or a
+// constant - moved or made where the instruction reads it, where it went through a doubleword of the stack.
+bool Tms6747::wideLeaf(const Expr &e) const {
+    if (optimize_ <= 0 || e.type() == nullptr || !isWide(e.type())) return false;
+    if (dynamic_cast<const Num *>(&e) != nullptr) return true;
+    return regFor(e) != nullptr;
+}
+void Tms6747::wideLeafInto(const Expr &e, const char *reg) {
+    const std::string hi = hiOf(reg);
+    if (const Num *n = dynamic_cast<const Num *>(&e)) {
+        if (n->type()->isFloating()) fpConst(n->type(), static_cast<double>(n->dvalue()), reg);
+        else { movImm(reg, n->value()); movImm(hi.c_str(), n->value() >> 32); }
+        return;
+    }
+    const char *r = regFor(e);
+    out_ << "\tMV\t" << r << ", " << reg << "\n\tMV\t" << hiOf(r) << ", " << hi << "\n";
+}
+
+// An integer constant an instruction or one MVK can carry, under conversions between word-wide integers.
+bool Tms6747::smallConst(const Expr &e, long long &v) const {
+    if (optimize_ <= 0 || e.type() == nullptr) return false;
+    const Expr *x = &e;
+    while (const Cast *c = dynamic_cast<const Cast *>(x)) {
+        const Type *to = c->type(), *from = c->value().type();
+        if (to == nullptr || from == nullptr || !to->isInteger() || !from->isInteger()) return false;
+        if (to->size(target_) != 4 || from->size(target_) != 4) return false;
+        x = &c->value();
+    }
+    const Num *n = dynamic_cast<const Num *>(x);
+    if (n == nullptr || n->type() == nullptr || !n->type()->isInteger() || n->type()->size(target_) != 4) return false;
+    v = n->value();
+    return v >= -32768 && v <= 32767;
+}
+
+// An address is formed by the registers of one side: the A side here, a B register's value through a copy.
+std::string Tms6747::aSide(const char *reg, const char *scratch) {
+    if (reg[0] == 'A') return reg;
+    out_ << "\tMV\t" << reg << ", " << scratch << "\n";
+    return scratch;
+}
+
+// **`*(p + i)` as one operand, `*+p[i]`**: the base and the index in registers, the index counted in elements - what
+// the processor's addressing does for nothing, where the walker multiplied, added and then loaded. For an access of
+// type t through `pointer`, which is `p + i * sizeof t` as the parser built it (or p alone): p and i each a register's
+// (leafReg), i a constant up to 31, or one of the two worked out into A4. For a store both are registers' or
+// constants, since A4 (and A5) hold the value; the copies a B register needs go through A3 and A6.
+bool Tms6747::operandAt(const Expr &pointer, const Type *t, bool store, std::string &operand) {
+    if (optimize_ <= 0 || t == nullptr || t->isArray() || t->isStructOrUnion()) return false;
+    const int size = isWide(t) ? 8 : t->size(target_);
+    if (size != 1 && size != 2 && size != 4 && size != 8) return false;
+    const Expr *p = &pointer;
+    const Expr *index = nullptr;
+    long long k = 0;
+    bool constant = false;
+    const Binary *b = dynamic_cast<const Binary *>(p);
+    if (b != nullptr && b->op() == BinOp::Add && b->lhs().type() != nullptr && b->lhs().type()->isPointer()) {
+        const Binary *mul = dynamic_cast<const Binary *>(&b->rhs());
+        const Num *stride = mul != nullptr && mul->op() == BinOp::Mul ? dynamic_cast<const Num *>(&mul->rhs()) : nullptr;
+        if (stride == nullptr || stride->value() != size) return false;
+        if (mul->lhs().type() == nullptr || mul->lhs().type()->size(target_) != 4 || !mul->lhs().type()->isInteger()) return false;
+        if (smallConst(mul->lhs(), k)) { if (k < 0 || k > 31) return false; constant = true; }
+        else index = &mul->lhs();
+        p = &b->lhs();
+    }
+    const char *baseReg = leafReg(*p);
+    const char *indexReg = index != nullptr ? leafReg(*index) : nullptr;
+    const bool indexDone = index == nullptr || indexReg != nullptr;
+    if (baseReg == nullptr && !indexDone) return false;           // two things to work out: the long way
+    if (store && (baseReg == nullptr || !indexDone)) return false;
+    if (baseReg == nullptr && index == nullptr && !constant) return false;   // `*p`, p worked out: nothing gained
+    std::string base, at;
+    if (baseReg == nullptr) {
+        p->accept(*this);                       // the pointer into A4, the index a register's or a constant
+        base = "A4";
+        if (indexReg != nullptr) at = aSide(indexReg, "A6");
+    } else if (!indexDone) {
+        index->accept(*this);                   // the index into A4, the pointer a register's
+        at = "A4";
+        base = aSide(baseReg, "A3");
+    } else {
+        base = aSide(baseReg, "A3");
+        if (indexReg != nullptr) at = aSide(indexReg, "A6");
+    }
+    if (index == nullptr) operand = constant && k != 0 ? "*+" + base + "[" + std::to_string(k) + "]" : "*" + base;
+    else                  operand = "*+" + base + "[" + at + "]";
+    return true;
+}
+
+void Tms6747::loadAt(const Type *t, const std::string &operand) {
+    if (isWide(t)) { out_ << "\tLDDW\t" << operand << ", A5:A4\n\tNOP\t4\n"; return; }
+    const int sz = t->size(target_);
+    const bool sign = t->isSigned(target_);
+    const char *op = sz == 1 ? (sign ? "LDB" : "LDBU") : sz == 2 ? (sign ? "LDH" : "LDHU") : "LDW";
+    out_ << "\t" << op << "\t" << operand << ", A4\n\tNOP\t4\n";
+}
 
 // ---- bit-fields ----------------------------------------------------------
 // A bit-field lives in a storage unit at the member's offset, width bits from bitOffset up.
@@ -525,6 +743,50 @@ void Tms6747::visit(const Assign &n) {
     // A struct's value is its address, one word; a long long or a double is
     // the pair A5:A4, and both words are kept - the address may use A5.
     const bool byAddress = n.type()->isStructOrUnion();
+    // 1.30: to a local in a register, and through an address that is registers
+    if (const char *r = regFor(n.target())) {
+        n.value().accept(*this);
+        if (isWide(n.target().type())) { out_ << "\tMV\tA4, " << r << "\n\tMV\tA5, " << hiOf(r) << "\n"; return; }
+        if (!n.target().type()->isFloating()) narrowInt(n.target().type());
+        out_ << "\tMV\tA4, " << r << "\n";
+        return;
+    }
+    if (optimize_ > 0 && bf == nullptr && !byAddress) {
+        const Unary *u = dynamic_cast<const Unary *>(&n.target());
+        if (u != nullptr && u->op() == '*') {
+            // whether it will do, before anything is written: both parts registers' or constants
+            const Expr *p = &u->operand();
+            const Binary *b = dynamic_cast<const Binary *>(p);
+            bool plain = false;
+            if (b != nullptr && b->op() == BinOp::Add && b->lhs().type() != nullptr && b->lhs().type()->isPointer()) {
+                const Binary *mul = dynamic_cast<const Binary *>(&b->rhs());
+                long long k = 0;
+                plain = leafReg(b->lhs()) != nullptr && mul != nullptr && mul->op() == BinOp::Mul &&
+                        (leafReg(mul->lhs()) != nullptr || smallConst(mul->lhs(), k));
+            } else {
+                plain = leafReg(*p) != nullptr;
+            }
+            if (plain) {
+                n.value().accept(*this);
+                std::string at;
+                if (operandAt(*p, n.type(), true, at)) {
+                    if (isWide(n.type())) out_ << "\tSTDW\tA5:A4, " << at << "\n";
+                    else {
+                        const int sz = n.type()->size(target_);
+                        out_ << "\t" << (sz == 1 ? "STB" : sz == 2 ? "STH" : "STW") << "\tA4, " << at << "\n";
+                    }
+                    return;
+                }
+                // not after all (a stride that is not the element's): the value is in A4, the long way from there
+                pushValue(n.type());
+                genAddr(n.target());
+                out_ << "\tMV\tA4, A6\n";
+                popValue(n.type(), "A4");
+                store(n.type(), "A6");
+                return;
+            }
+        }
+    }
     n.value().accept(*this);        // A4 = value (a struct's is its address)
     if (byAddress) push(); else pushValue(n.type());    // save the value
     if (bf) bitFieldUnitAddr(*bf);  // A4 = the unit's address
@@ -570,7 +832,13 @@ void Tms6747::visit(const Unary &n) {
         isZero(n.operand().type());
         return;
     case '&': genAddr(n.operand()); return;
-    case '*': n.operand().accept(*this); load(n.type()); return;
+    case '*': {
+        std::string at;
+        if (operandAt(n.operand(), n.type(), false, at)) { loadAt(n.type(), at); return; }
+        n.operand().accept(*this);
+        load(n.type());
+        return;
+    }
     default:  unsupported("this unary operator");
     }
 }
@@ -589,11 +857,92 @@ void Tms6747::visit(const Binary &n) {
     }
 
     const Type *ot = n.lhs().type();        // the operands' common type
+    // 1.30: an operand that is a register's value or a constant is moved, not pushed and popped - and a constant
+    // the instruction can carry is written in it
+    long long k = 0;
+    bool constant = false;
+    const char *leaf = nullptr;
+    if (optimize_ > 0 && !isWide(ot) && ((leaf = leafReg(n.rhs())) != nullptr || (!ot->isFloating() && (constant = smallConst(n.rhs(), k))))) {
+        n.lhs().accept(*this);
+        const bool sign = !ot->isFloating() && ot->isSigned(target_);
+        if (constant) {
+            const bool five = k >= -16 && k <= 15;
+            switch (n.op()) {
+            case BinOp::Add: if (five) { out_ << "\tADD\t" << k << ", A4, A4\n"; narrowInt(n.type()); return; } break;
+            case BinOp::Sub: if (k >= -15 && k <= 16) { out_ << "\tADD\t" << -k << ", A4, A4\n"; narrowInt(n.type()); return; } break;
+            case BinOp::Mul:
+                if (k > 0 && (k & (k - 1)) == 0) {
+                    int s = 0;
+                    while ((1LL << s) != k) s++;
+                    if (s > 0) out_ << "\tSHL\tA4, " << s << ", A4\n";
+                    narrowInt(n.type());
+                    return;
+                }
+                break;
+            // by a power of two: a shift and no call of the helper - the dividend made right first where it may be
+            // negative, since C divides toward zero
+            case BinOp::Div:
+                if (k > 1 && (k & (k - 1)) == 0) {
+                    int s = 0;
+                    while ((1LL << s) != k) s++;
+                    if (!sign) out_ << "\tSHRU\tA4, " << s << ", A4\n";
+                    else out_ << "\tSHR\tA4, 31, A6\n\tSHRU\tA6, " << (32 - s) << ", A6\n\tADD\tA4, A6, A4\n\tSHR\tA4, " << s << ", A4\n";
+                    narrowInt(n.type());
+                    return;
+                }
+                break;
+            case BinOp::Mod:
+                if (!sign && k > 1 && (k & (k - 1)) == 0) {
+                    int s = 0;
+                    while ((1LL << s) != k) s++;
+                    out_ << "\tEXTU\tA4, " << (32 - s) << ", " << (32 - s) << ", A4\n";
+                    narrowInt(n.type());
+                    return;
+                }
+                break;
+            case BinOp::Shl: if (k >= 0 && k <= 31) { out_ << "\tSHL\tA4, " << k << ", A4\n"; narrowInt(n.type()); return; } break;
+            case BinOp::Shr: if (k >= 0 && k <= 31) { out_ << (sign ? "\tSHR\tA4, " : "\tSHRU\tA4, ") << k << ", A4\n"; narrowInt(n.type()); return; } break;
+            case BinOp::Eq: if (five) { out_ << "\tCMPEQ\t" << k << ", A4, A4\n"; return; } break;
+            case BinOp::Ne: if (five) { out_ << "\tCMPEQ\t" << k << ", A4, A4\n\tXOR\t1, A4, A4\n"; return; } break;
+            // `CMPGT k, A4` is k > A4
+            case BinOp::Lt: if (five && sign) { out_ << "\tCMPGT\t" << k << ", A4, A4\n"; return; } break;
+            case BinOp::Gt: if (five && sign) { out_ << "\tCMPLT\t" << k << ", A4, A4\n"; return; } break;
+            case BinOp::Le: if (five && sign) { out_ << "\tCMPLT\t" << k << ", A4, A4\n\tXOR\t1, A4, A4\n"; return; } break;
+            case BinOp::Ge: if (five && sign) { out_ << "\tCMPGT\t" << k << ", A4, A4\n\tXOR\t1, A4, A4\n"; return; } break;
+            default: break;
+            }
+            movImm("A6", k);
+        } else {
+            out_ << "\tMV\t" << leaf << ", A6\n";
+        }
+    } else if (optimize_ > 0 && !isWide(ot) && ((leaf = leafReg(n.lhs())) != nullptr || (!ot->isFloating() && (constant = smallConst(n.lhs(), k))))) {
+        n.rhs().accept(*this);
+        out_ << "\tMV\tA4, A6\n";
+        if (constant) movImm("A4", k);
+        else          out_ << "\tMV\t" << leaf << ", A4\n";
+    } else if (optimize_ > 0 && isWide(ot) && wideLeaf(n.rhs())) {     // 1.31: the same for a pair
+        n.lhs().accept(*this);
+        wideLeafInto(n.rhs(), "A6");
+    } else if (optimize_ > 0 && isWide(ot) && wideLeaf(n.lhs())) {
+        n.rhs().accept(*this);
+        out_ << "\tMV\tA4, A6\n\tMV\tA5, A7\n";
+        wideLeafInto(n.lhs(), "A4");
+    } else {
     n.lhs().accept(*this);          // A4 = lhs
-    pushValue(ot);
+    // 1.31: across a call in the right operand the left one waits in a saved register, where there is one free
+    std::string held;
+    if (!heldFree_.empty() && !isWide(ot) && !inPairWide(ot)) {
+        LocalScan calls(target_);
+        n.rhs().accept(calls);
+        if (calls.hasCall && calls.maxArgs <= 6 && !calls.returnsTwice) { held = heldFree_.back(); heldFree_.pop_back(); heldUsed_.insert(held); }
+    }
+    if (!held.empty()) out_ << "\tMV\tA4, " << held << "\n";
+    else pushValue(ot);
     n.rhs().accept(*this);          // A4 = rhs
     moveValue(ot, "A6");             // A6 = rhs
-    popValue(ot, "A4");              // A4 = lhs   (now A4=lhs, A6=rhs)
+    if (!held.empty()) { out_ << "\tMV\t" << held << ", A4\n"; heldFree_.push_back(held); }
+    else popValue(ot, "A4");         // A4 = lhs   (now A4=lhs, A6=rhs)
+    }
 
     if (ot->isFloating()) { fpBinary(n, isDouble(ot)); return; }
     if (isWide(ot)) { wideBinary(n); return; }
@@ -757,6 +1106,39 @@ void Tms6747::wideBinary(const Binary &n) {
 
 void Tms6747::visit(const Postfix &n) {
     const Type *t = n.type();
+    // 1.30: a local in a register steps where it is; the value is the old one
+    if (const char *r = regFor(n.target())) {
+        const int step = n.step();
+        if (isWide(t)) {                                // 1.31: a pair - the old value stays in A5:A4, the new is made in A7:A6
+            const std::string hi = hiOf(r);
+            out_ << "\tMV\t" << r << ", A4\n\tMV\t" << hi << ", A5\n";
+            if (t->isFloating()) {
+                fpConst(t, static_cast<double>(step), "A6");
+                out_ << (n.increment() ? "\tADDDP" : "\tSUBDP") << "\tA5:A4, A7:A6, A7:A6\n\tNOP\t6\n";
+            } else {
+                if (step != 1) unsupported("a 64-bit step other than 1");
+                if (n.increment()) out_ << "\tADD\tA4, 1, A6\n\tCMPEQ\t0, A6, A0\n\tADD\tA5, A0, A7\n";
+                else               out_ << "\tCMPEQ\t0, A4, A0\n\tSUB\tA4, 1, A6\n\tSUB\tA5, A0, A7\n";
+            }
+            out_ << "\tMV\tA6, " << r << "\n\tMV\tA7, " << hi << "\n";
+            return;
+        }
+        if (t->isFloating()) {
+            fpConst(t, static_cast<double>(step), "A6");
+            out_ << "\tMV\t" << r << ", A4\n";
+            out_ << (n.increment() ? "\tADDSP" : "\tSUBSP") << "\tA4, A6, A6\n\tNOP\t3\n\tMV\tA6, " << r << "\n";
+            return;
+        }
+        out_ << "\tMV\t" << r << ", A4\n";
+        const int sz = t->size(target_);
+        const bool sign = t->isSigned(target_);
+        if (step >= 0 && step <= 15) out_ << "\tADD\t" << (n.increment() ? step : -step) << ", A4, A6\n";
+        else { movImm("A6", step); out_ << (n.increment() ? "\tADD\tA4, A6, A6\n" : "\tSUB\tA4, A6, A6\n"); }
+        if (sz == 1)      out_ << (sign ? "\tEXT\tA6, 24, 24, A6\n" : "\tEXTU\tA6, 24, 24, A6\n");
+        else if (sz == 2) out_ << (sign ? "\tEXT\tA6, 16, 16, A6\n" : "\tEXTU\tA6, 16, 16, A6\n");
+        out_ << "\tMV\tA6, " << r << "\n";
+        return;
+    }
     genAddr(n.target());            // A4 = address
     push();                         // save address
     load(t);                        // A4 = old value
@@ -893,8 +1275,15 @@ void Tms6747::genAlloca(const Call &n) {
 // 32 bits here, and ABS of INT_MIN saturates where C leaves it undefined.
 bool Tms6747::absInPlace(const Call &n) {
     if (optimize_ <= 0 || n.callee() != nullptr || n.args().size() != 1) return false;
-    if ((n.name() != "abs" && n.name() != "labs") || defined_.count(n.name()) != 0) return false;
     const Type *a = n.args()[0]->type();
+    // fabs of a double is one ABSDP (two cycles) where the call was some thirty: the sign bit cleared, as the library does.
+    if (n.name() == "fabs" && defined_.count(n.name()) == 0 && a->isFloating() && a->size(target_) == 8 &&
+        n.type()->isFloating() && n.type()->size(target_) == 8) {
+        n.args()[0]->accept(*this);
+        out_ << "\tABSDP\tA5:A4, A5:A4\n\tNOP\t1\n";
+        return true;
+    }
+    if ((n.name() != "abs" && n.name() != "labs") || defined_.count(n.name()) != 0) return false;
     if (!a->isInteger() || !a->isSigned(target_) || a->size(target_) != 4 || n.type()->size(target_) != 4) return false;
     n.args()[0]->accept(*this);
     out_ << "\tABS\tA4, A4\n";
@@ -934,7 +1323,9 @@ void Tms6747::visit(const Call &n) {
     int end = 4;
     for (int k = 0; k < onStack; k++) at[k] = stackArg(args[inRegs + k]->type(), end);
     int area = align8(end);
-    spAdjust(-area);
+    // 1.31: with nothing pushed and no argument on the stack, the word the callee writes is the frame's own lowest
+    const bool ownArea = !(fixedCallArea_ && onStack == 0 && stackBytes_ == 0);
+    if (ownArea) spAdjust(-area);
     for (int k = 0; k < onStack; k++) {
         genArg(n, inRegs + k);
         regAdd("B15", at[k], "B0");
@@ -963,7 +1354,7 @@ void Tms6747::visit(const Call &n) {
     if (sret) localAddr(n.resultSlot(), "A3");    // where the result goes
 
     call(n.callee() != nullptr ? "B1" : symName(n.name()));
-    spAdjust(area);
+    if (ownArea) spAdjust(area);
     if (pair) { localAddr(n.resultSlot(), "A3"); storePair(n.type()->size(target_), n.type()->align(target_)); }
     if (sret || pair) localAddr(n.resultSlot(), "A4");    // the value: its address
 }
@@ -1209,9 +1600,20 @@ void Tms6747::emitParams(const Function &fn) {
             copyBlock(t->size(target_), "A4", "A1", t->align(target_));
             continue;
         }
+        // 1.30: into its register, extended as its type says - a caller with no prototype in sight passed an int
+        const std::map<int, std::string>::const_iterator r = regOf_.find(ps[i].offset);
+        if (r != regOf_.end()) {
+            if (isWide(t)) { out_ << "\tMV\tA4, " << r->second << "\n\tMV\tA5, " << hiOf(r->second.c_str()) << "\n"; continue; }
+            if (!t->isFloating()) narrowInt(t);
+            out_ << "\tMV\tA4, " << r->second << "\n";
+            continue;
+        }
         localAddr(ps[i].offset, "A0");
         store(t, "A0");
     }
+    // the addresses of the global arrays kept in registers
+    for (std::map<std::string, std::string>::const_iterator g = globalReg_.begin(); g != globalReg_.end(); ++g)
+        movSym(g->second.c_str(), g->first);
 }
 
 // A15 points at the caller's B15 word - the ABI leaves it to the callee -
@@ -1222,16 +1624,36 @@ void Tms6747::emitParams(const Function &fn) {
 std::vector<std::string> Tms6747::savedRegs() const {
     std::vector<std::string> r;
     r.push_back("A15");
-    if (usesSavedPairRegs_) r.push_back("B13");
-    if (usesSavedArgRegs_) r.push_back("B12");
-    if (usesSavedPairRegs_) r.push_back("B11");
-    if (usesSavedArgRegs_) r.push_back("B10");
+    // 1.30: and the ones a local lives in
+    // 1.31: and the ones an operand was held in across a call
+    if (usesSavedPairRegs_ || varRegs_.count("B13") || heldUsed_.count("B13")) r.push_back("B13");
+    if (usesSavedArgRegs_ || varRegs_.count("B12") || heldUsed_.count("B12")) r.push_back("B12");
+    if (usesSavedPairRegs_ || varRegs_.count("B11") || heldUsed_.count("B11")) r.push_back("B11");
+    if (usesSavedArgRegs_ || varRegs_.count("B10") || heldUsed_.count("B10")) r.push_back("B10");
     if (hasCall_) r.push_back("B3");
-    if (usesSavedPairRegs_) r.push_back("A13");
-    if (usesSavedArgRegs_) r.push_back("A12");
-    if (usesSavedPairRegs_) r.push_back("A11");
-    if (usesSavedArgRegs_) r.push_back("A10");
+    if (usesSavedPairRegs_ || varRegs_.count("A13") || heldUsed_.count("A13")) r.push_back("A13");
+    if (usesSavedArgRegs_ || varRegs_.count("A12") || heldUsed_.count("A12")) r.push_back("A12");
+    if (usesSavedPairRegs_ || varRegs_.count("A11") || heldUsed_.count("A11")) r.push_back("A11");
+    if (usesSavedArgRegs_ || varRegs_.count("A10") || heldUsed_.count("A10")) r.push_back("A10");
     return r;
+}
+
+// **1.31: an operand held across a call.** `fib(n - 1) + fib(n - 2)` pushed the first result, called, and popped it:
+// a store, a load and its four cycles. The saved registers planRegisters left free hold such an operand instead -
+// in a function that is optimized, not variadic, touches no volatile storage, has no asm statement and does not
+// call setjmp (there everything stays as it was), and whose calls pass six arguments at most, since the seventh
+// and after travel in these registers.
+void Tms6747::planHeld(const Function &fn) {
+    heldFree_.clear();
+    returnReg_.clear();
+    if (optimize_ <= 0 || fn.touchesVolatile() || fn.isVariadic() || fn.hasAsm() || fn.interrupt() != 0) return;
+    LocalScan scan(target_);
+    scan.scan(fn);
+    if (scan.returnsTwice || !scan.hasCall || fn.params().size() > 6 || scan.maxArgs > 6) return;
+    static const char *const kSaved[] = { "B13", "B12", "B11", "B10", "A13", "A12", "A11", "A10" };
+    for (const char *r : kSaved) if (!varRegs_.count(r)) heldFree_.push_back(r);
+    // The first of them - on B3's side where one is free there - for the return address.
+    if (!heldFree_.empty()) { returnReg_ = heldFree_.front(); heldFree_.erase(heldFree_.begin()); }
 }
 // The frame as the second word of TI's exception index entry (tdeh_pr_c6000):
 // personality 3, SP restored from A15 (0x7f), the pop bitmask in the order
@@ -1276,6 +1698,9 @@ void Tms6747::emitScope(const Function &fn, int scope) {
     for (int pass = 0; pass < 2; pass++)
         for (const Local &l : fn.locals()) {
             if (l.scope != scope || l.isParam != (pass == 0) || l.name.empty()) continue;
+            // 1.30: a local kept in a register is left out - the .dwtag line names a frame slot, and its slot is not
+            // where it is; the debugger then lists no such variable rather than a stale one (as cpp11 does)
+            if (l.staticName.empty() && regOf_.count(l.offset) != 0) continue;
             out_ << "\t.dwtag\t" << (l.isParam ? "DW_TAG_formal_parameter" : "DW_TAG_variable")
                  << ", DW_AT_name(\"" << l.name << "\"), DW_AT_type(\"" << debugName(l.type) << "\"), ";
             if (!l.staticName.empty()) out_ << "DW_AT_location[DW_OP_addr " << l.staticName << "]\n";
@@ -1406,6 +1831,12 @@ void Tms6747::emitFunction(const Function &fn) {
     stackBytes_ = 0;
     usesSavedArgRegs_ = false;
     usesSavedPairRegs_ = false;
+    heldUsed_.clear();
+    // 1.31: not where the stack pointer moves under the body (alloca), nor in an interrupt routine, nor at -O0 - and
+    // not in a function that touches volatile storage, is variadic, has an asm statement or calls setjmp: those keep
+    // the frame and the calls 1.30 gave them.
+    fixedCallArea_ = optimize_ > 0 && !fn.callsAlloca() && fn.interrupt() == 0 && !fn.touchesVolatile() && !fn.isVariadic() && !fn.hasAsm();
+    if (fixedCallArea_) { LocalScan twice(target_); twice.scan(fn); if (twice.returnsTwice) fixedCallArea_ = false; }
 
     sretSlot_ = fn.sretSlot();
 
@@ -1421,10 +1852,28 @@ void Tms6747::emitFunction(const Function &fn) {
         vaStart_ = (stackParamOffset(fn.params(), named) + 3) / 4 * 4;   // a word past a packed char
     }
 
+    // 1.30: the locals that live in registers. A function with no call in its source may use the registers a call
+    // would destroy; if its code turns out to call a helper all the same - a division, a conversion - the body is
+    // written again without them.
+    planRegisters(fn, true);
+    planHeld(fn);
     // -g: each block's begin and end label, so its variables can be tagged with the code they live in
     if (lineSource() != nullptr) resetBlocks(fn.blocks());
     // The body goes first, into its own text, because what it does decides the prologue: B3 saved for a call, A10/B10/A12/B12 for one past six arguments.
     fn.body().accept(*this);
+    if (leafRegs_ && hasCall_) {
+        out_.str(std::string());
+        resetLabels();
+        hasCall_ = false;
+        stackBytes_ = 0;
+        usesSavedArgRegs_ = false;
+        usesSavedPairRegs_ = false;
+        heldUsed_.clear();
+        planRegisters(fn, false);
+        planHeld(fn);
+        if (lineSource() != nullptr) resetBlocks(fn.blocks());
+        fn.body().accept(*this);
+    }
     // -g (1.24, D10): the closing brace has a line of its own, as cl6x writes it, so the code after the last
     // statement - an `if` that was not taken, the epilogue - is not the last statement's line
     if (lineSource() != nullptr)
@@ -1475,24 +1924,38 @@ void Tms6747::emitFunction(const Function &fn) {
 
     int frame = align8(fn.frameSize());
     bool needFrame = frame > 0 || hasCall_ || !fn.params().empty() || sretSlot_ != 0 || fn.callsAlloca();
+    if (hasCall_ && !returnReg_.empty()) heldUsed_.insert(returnReg_);      // 1.31: saved with the frame, like an operand's
     std::vector<std::string> saved = savedRegs();
+    // **1.31, -O1 and above: no frame where the code names none.** A function that calls nothing, saves nothing and
+    // whose parameters and locals all went into registers set up A15 and 56 bytes of stack and dropped them again -
+    // nine cycles of `least(a, b)`. Its text is looked at: no A15 (a local or a parameter in memory, an address), no
+    // B3, and no debugger's description, which places variables by A15. What it pushes goes below the caller's B15
+    // as it went below its own. Scheduled functions only: one with volatile storage or an asm statement keeps its frame.
+    if (needFrame && optimize_ > 0 && schedule && !hasCall_ && sretSlot_ == 0 && !fn.callsAlloca() && fn.interrupt() == 0 &&
+        !fn.isVariadic() && saved.size() == 1 && lineSource() == nullptr) {
+        const std::string text = params + body;
+        if (text.find("A15") == std::string::npos && text.find("B3") == std::string::npos) needFrame = false;
+    }
     if (needFrame) {
         out_ << "\tSTW\tA15, *B15\n";               // in the caller's word
         out_ << "\tMV\tB15, A15\n";
         // 1.10: the frame is taken before anything is stored in it. The saves came first, below a stack pointer not
         // yet moved, and an interrupt between a save and the move wrote its own frame over B3 (the stress of the
         // timer example: a return to 0x68).
-        spAdjust(-(kSaveBytes + frame));
+        spAdjust(-(kSaveBytes + frame + (fixedCallArea_ && hasCall_ ? 8 : 0)));      // 1.31: and the callee's word
         for (size_t k = 1; k < saved.size(); k++)     // a leaf leaves B3 alone
             out_ << "\tSTW\t" << saved[k] << ", *-A15(" << 4 * k << ")\n";
+        if (hasCall_ && !returnReg_.empty()) out_ << "\tMV\tB3, " << returnReg_ << "\n";     // 1.31
     }
 
     out_ << params << body;
 
     out_ << returnLabel_ << ":\n";
     if (needFrame) {
+        const bool kept = hasCall_ && !returnReg_.empty();      // 1.31: the return address from its register
+        if (kept) out_ << "\tMV\t" << returnReg_ << ", B3\n";
         for (size_t k = 1; k < saved.size(); k++)
-            out_ << "\tLDW\t*-A15(" << 4 * k << "), " << saved[k] << "\n";
+            if (!(kept && saved[k] == "B3")) out_ << "\tLDW\t*-A15(" << 4 * k << "), " << saved[k] << "\n";
         out_ << "\tMV\tA15, B15\n";                 // drop the frame: SP = FP
         out_ << "\tLDW\t*A15, A15\n\tNOP\t4\n";      // the caller's FP, last
     }

@@ -8,6 +8,7 @@ namespace {
 const int kSObjName = 0x1101, kSCompile3 = 0x113c, kSFrameProc = 0x1012;
 const int kSGProc32 = 0x1110, kSLProc32 = 0x110f, kSEnd = 0x0006, kSBlock32 = 0x1103;
 const int kSRegRel32 = 0x1111, kSLData32 = 0x110c, kSGData32 = 0x110d, kSUdt = 0x1108;
+const int kSLocal = 0x113e, kSDefRangeRegister = 0x1141, kCvLvarIsParam = 1;
 const int kDebugSSymbols = 0xf1, kCvSignatureC13 = 4, kMachineAmd64 = 0xd0, kRegRbp = 334;
 
 // S_FRAMEPROC flags: locals and parameters both off RBP (encoded 2, bits 14-15 and 16-17).
@@ -372,14 +373,50 @@ void writeData(Records &r, int kind, unsigned type, const std::string &symbol, c
     r.end();
 }
 
-void writeLocal(Records &r, const Local &l, Types &types) {
+// The register a local is kept in for the whole function (1.30, DwarfFunction::registers), or null: its slot.
+const DwarfFunction::RegisterLocal *inRegister(const DwarfFunction &f, const Local &l) {
+    if (!l.staticName.empty()) return nullptr;
+    for (const DwarfFunction::RegisterLocal &g : f.registers)
+        if (g.offset == l.offset) return &g;
+    return nullptr;
+}
+
+// CV_AMD64_RAX is 328, then rbx, rcx, rdx, rsi, rdi, rbp, rsp, and r8 to r15 from 336.
+int cvRegister(const std::string &reg) {
+    static const char *const kNames[] = { "%rax", "%rbx", "%rcx", "%rdx", "%rsi", "%rdi", "%rbp", "%rsp",
+                                          "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15" };
+    for (int k = 0; k < 16; k++) if (reg == kNames[k]) return 328 + k;
+    return 0;
+}
+
+// **A local in a register** (1.30): S_LOCAL, then one S_DEFRANGE_REGISTER from where the body starts - the
+// parameters moved in - to the code's end, as cl writes an optimised local; the register holds the variable and
+// nothing else all that way. Its slot is no record: nothing writes it.
+void writeRegisterLocal(Records &r, const DwarfFunction &f, const Local &l, const DwarfFunction::RegisterLocal &g, Types &types) {
+    std::string &o = r.out();
+    r.begin(kSLocal);
+    num(o, "  .long", types.declared(l.type, l.enumType));
+    num(o, "  .short", l.isParam ? kCvLvarIsParam : 0);
+    name(o, l.name);
+    r.end();
+    const std::string &from = f.bodyStart.empty() ? f.prologEnd : f.bodyStart;
+    r.begin(kSDefRangeRegister);
+    num(o, "  .short", cvRegister(g.reg));
+    num(o, "  .short", 0);
+    line(o, "  .secrel32 " + from);
+    line(o, "  .secidx " + from);
+    line(o, "  .short " + f.codeEnd + "-" + from);
+    r.end();
+}
+
+void writeLocal(Records &r, const DwarfFunction &f, const Local &l, Types &types) {
     if (!l.staticName.empty()) {
         writeData(r, kSLData32, types.declared(l.type, l.enumType), l.staticName, l.name);
         return;
     }
     std::string &o = r.out();
     r.begin(kSRegRel32);
-    num(o, "  .long", -static_cast<long long>(l.offset));
+    num(o, "  .long", -static_cast<long long>(l.offset) - f.frameBias);
     num(o, "  .long", types.declared(l.type, l.enumType));
     num(o, "  .short", kRegRbp);
     name(o, l.name);
@@ -399,7 +436,13 @@ bool declaresAnything(const DwarfFunction &f, int scope) {
 void writeScope(Records &r, const DwarfFunction &f, int scope, Types &types) {
     for (int pass = 0; pass < 2; pass++)
         for (const Local &l : *f.locals)
-            if (l.scope == scope && l.isParam == (pass == 0)) writeLocal(r, l, types);
+            if (l.scope == scope && l.isParam == (pass == 0) && !inRegister(f, l)) writeLocal(r, f, l, types);
+    // the S_LOCALs after every other record of the scope: dbghelp lists nothing of a scope that comes after an
+    // S_LOCAL and its S_DEFRANGE but a block (cpp11 2.7, measured) - parameters still first among them
+    for (int pass = 0; pass < 2; pass++)
+        for (const Local &l : *f.locals)
+            if (l.scope == scope && l.isParam == (pass == 0))
+                if (const DwarfFunction::RegisterLocal *g = inRegister(f, l)) writeRegisterLocal(r, f, l, *g, types);
 
     for (std::size_t b = 1; b < f.blocks.size(); b++) {
         const DwarfBlock &block = f.blocks[b];

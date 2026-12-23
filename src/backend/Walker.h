@@ -4,6 +4,7 @@
 #include "Dwarf.h"
 
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,16 @@ protected:
     virtual bool marksClosingBrace() const { return false; }
     // Whether the walk goes through the optimizer (-O1 and above): -g then adds no instruction of its own.
     virtual bool optimizing() const { return false; }
+    // 1.30: before the label a loop's branch back goes to - where a backend lines a loop's first instruction up
+    virtual void alignLoop() {}
+    // after a loop's branch back, before its end label: where a backend lines up what follows the loop, so that
+    // the next branch does not share the loop's last block of code
+    virtual void alignAfterLoop() {}
+    // after a for loop's first clause, before its test: where a backend may write a faster loop of its own over
+    // the first turns, leaving the loop as written to do the rest from wherever that one stops
+    virtual void loopAhead(const For &n) { (void)n; }
+    // at the same place, asked first: whether the backend wrote the whole loop itself, so that none follows
+    virtual bool loopInFull(const For &n) { (void)n; return false; }
     void markClosingBrace(const Stmt &body);
     // Whether a loop's branch back has a line of its own (1.24, the full-scale audit's D10): the body's closing
     // brace, or the loop's own line when the body is one statement - so the code after an `if`'s end label that
@@ -97,4 +108,72 @@ private:
     std::size_t notCode_ = 0;
     struct Mark { std::size_t size; std::size_t notCode; };
     std::vector<Mark> marks_;
+};
+
+// **What a function's body does with each of its locals** (1.30), asked before the function is written: the scalar
+// locals whose address is never formed - every mention a read of the whole variable, or the target of an assignment
+// or of ++ and -- - are the ones a backend may keep in a register, the most used first. A use inside a loop weighs
+// eight times one outside, as cpp11's count does. A slot two different kinds of variable share, an aggregate, an
+// array, and anything reached by address stays in memory.
+struct LocalUse {
+    long weight = 0;
+    bool addressed = false;
+    int size = 0;
+    bool isSigned = false;
+    bool floating = false;
+    bool pointer = false;
+};
+
+// GCC's names for a function that returns twice (setjmp and its kin): what it is called with must not sit below the
+// frame, and a local it may roll back stays in memory.
+bool returnsTwiceName(const std::string &name);
+
+class LocalScan final : public Visitor {
+public:
+    explicit LocalScan(const Target &target) : target_(target) {}
+    void scan(const Function &fn);
+
+    std::map<int, LocalUse> slots;     // by frame offset
+    std::map<std::string, long> globalArrays;   // a global array named, weighted like a use: its address is a constant
+    bool hasCall = false;
+    bool hasLoop = false;
+    bool returnsTwice = false;
+    std::size_t maxArgs = 0;           // the most arguments any call passes
+
+    void visit(const Num &) override {}
+    void visit(const Var &n) override;
+    void visit(const StrLit &) override {}
+    void visit(const VaStart &n) override { address(n.list()); }
+    void visit(const VaArg &n) override { address(n.list()); }
+    void visit(const Assign &n) override;
+    void visit(const Unary &n) override;
+    void visit(const Postfix &n) override;
+    void visit(const Cast &n) override { n.value().accept(*this); }
+    void visit(const MemberAccess &n) override { address(n.object()); }
+    void visit(const Comma &n) override { n.left().accept(*this); n.right().accept(*this); }
+    void visit(const Conditional &n) override { n.cond().accept(*this); n.thenArm().accept(*this); n.elseArm().accept(*this); }
+    void visit(const Call &n) override;
+    void visit(const Binary &n) override { n.lhs().accept(*this); n.rhs().accept(*this); }
+    void visit(const ExprStmt &n) override { n.expr().accept(*this); }
+    void visit(const Return &n) override { if (n.hasValue()) n.value().accept(*this); }
+    void visit(const Block &n) override { for (const StmtPtr &s : n.body()) s->accept(*this); }
+    void visit(const If &n) override { n.cond().accept(*this); n.thenArm().accept(*this); if (n.elseArm()) n.elseArm()->accept(*this); }
+    void visit(const While &n) override;
+    void visit(const For &n) override;
+    void visit(const DoWhile &n) override;
+    void visit(const Switch &n) override { n.cond().accept(*this); n.body().accept(*this); }
+    void visit(const Case &n) override { n.body().accept(*this); }
+    void visit(const Goto &) override {}
+    void visit(const Label &n) override { n.body().accept(*this); }
+    void visit(const Break &) override {}
+    void visit(const Continue &) override {}
+    void visit(const AsmStmt &) override {}
+
+private:
+    const Target &target_;
+    int depth_ = 0;
+    int forced_ = 0;        // inside an expression whose address is formed in a way not known: every local in it is addressed
+    void note(const Var &v, int times);
+    // The expression as genAddr reaches it: a local named there has its address formed.
+    void address(const Expr &e);
 };

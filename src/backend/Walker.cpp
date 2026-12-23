@@ -112,6 +112,24 @@ void Walker::visit(const If &n) {
 void Walker::visit(const While &n) {
     markLine(n);
     int id = nextLabel();
+    // **The test at the bottom, under -O** (1.30): one branch a turn, not two - the loop is entered by a jump to its
+    // test, which `continue` goes to as well.
+    if (optimizing()) {
+        jumps_.push_back({ label("end", id), label("test", id) });
+        jump(label("test", id));
+        alignLoop();
+        defineLabel(label("begin", id));
+        n.body().accept(*this);
+        markClosingBrace(n.body());
+        defineLabel(label("test", id));
+        markLine(n);
+        genTruth(n.cond());
+        branchIfNotZero(label("begin", id));
+        alignAfterLoop();
+        defineLabel(label("end", id));
+        jumps_.pop_back();
+        return;
+    }
     jumps_.push_back({ label("end", id), label("begin", id) });
     defineLabel(label("begin", id));
     genTruth(n.cond());
@@ -132,6 +150,33 @@ void Walker::visit(const For &n) {
     jumps_.push_back({ label("end", id), label("step", id) });
 
     if (n.init()) n.init()->accept(*this);
+    // the test at the bottom, under -O (see While): the step falls into it
+    if (optimizing() && n.cond()) {
+        if (loopInFull(n)) {
+            closeBlock(n.scope());
+            jumps_.pop_back();
+            return;
+        }
+        loopAhead(n);
+        jump(label("test", id));
+        alignLoop();
+        defineLabel(label("begin", id));
+        n.body().accept(*this);
+        defineLabel(label("step", id));
+        if (n.step()) {
+            markLine(n);
+            n.step()->accept(*this);
+        }
+        defineLabel(label("test", id));
+        markLine(n);
+        genTruth(*n.cond());
+        branchIfNotZero(label("begin", id));
+        alignAfterLoop();
+        defineLabel(label("end", id));
+        closeBlock(n.scope());
+        jumps_.pop_back();
+        return;
+    }
     defineLabel(label("begin", id));
     if (n.cond()) {
 
@@ -163,6 +208,7 @@ void Walker::visit(const DoWhile &n) {
     int id = nextLabel();
     jumps_.push_back({ label("end", id), label("step", id) });
 
+    if (optimizing()) alignLoop();
     defineLabel(label("begin", id));
     n.body().accept(*this);
     defineLabel(label("step", id));
@@ -170,6 +216,7 @@ void Walker::visit(const DoWhile &n) {
     if (dynamic_cast<const Block *>(&n.body()) != nullptr) markBackEdge(n.body(), 0);
     genTruth(n.cond());
     branchIfNotZero(label("begin", id));
+    if (optimizing()) alignAfterLoop();
     defineLabel(label("end", id));
 
     jumps_.pop_back();
@@ -241,4 +288,136 @@ void Walker::visit(const Continue &n) {
             return;
         }
     }
+}
+
+// ---- LocalScan (1.30) -------------------------------------------------------
+bool returnsTwiceName(const std::string &name) {
+    std::size_t at = 0;
+    while (at < 2 && at < name.size() && name[at] == '_') at++;
+    static const char *const kNames[] = { "setjmp", "setjmpex", "sigsetjmp", "savectx", "vfork", "getcontext" };
+    for (const char *k : kNames)
+        if (name.compare(at, std::string::npos, k) == 0) return true;
+    return false;
+}
+
+void LocalScan::scan(const Function &fn) {
+    slots.clear();
+    globalArrays.clear();
+    maxArgs = 0;
+    hasCall = hasLoop = returnsTwice = false;
+    depth_ = forced_ = 0;
+    fn.body().accept(*this);
+    // A parameter is written once on entry, whatever the body does with it.
+    for (const Param &p : fn.params()) {
+        std::map<int, LocalUse>::iterator it = slots.find(p.offset);
+        if (it == slots.end()) continue;
+        const Type *t = p.type;
+        if (t == nullptr || t->isStructOrUnion() || t->isArray() || t->size(target_) != it->second.size ||
+            t->isFloating() != it->second.floating)
+            it->second.addressed = true;
+        else
+            it->second.weight += 1;
+    }
+}
+
+void LocalScan::note(const Var &v, int times) {
+    if (!v.isLocal()) return;
+    LocalUse &u = slots[v.offset()];
+    const Type *t = v.type();
+    if (forced_ > 0 || t == nullptr || t->isStructOrUnion() || t->isArray() || t->isFunction() || t->isVoid()) {
+        u.addressed = true;
+        return;
+    }
+    const int size = t->size(target_);
+    const bool sign = !t->isFloating() && !t->isPointer() && t->isSigned(target_);
+    if (u.size != 0 && (u.size != size || u.isSigned != sign || u.floating != t->isFloating() || u.pointer != t->isPointer()))
+        u.addressed = true;     // two kinds of variable on one slot
+    u.size = size;
+    u.isSigned = sign;
+    u.floating = t->isFloating();
+    u.pointer = t->isPointer();
+    u.weight += static_cast<long>(times) << (depth_ > 4 ? 12 : 3 * depth_);
+}
+
+void LocalScan::visit(const Var &n) {
+    note(n, 1);
+    if (!n.isLocal() && n.type() != nullptr && n.type()->isArray())
+        globalArrays[n.name()] += 1L << (depth_ > 4 ? 12 : 3 * depth_);
+}
+
+void LocalScan::address(const Expr &e) {
+    if (const Var *v = dynamic_cast<const Var *>(&e)) {
+        if (v->isLocal()) slots[v->offset()].addressed = true;
+        return;
+    }
+    if (const Unary *u = dynamic_cast<const Unary *>(&e)) {
+        if (u->op() == '*') { u->operand().accept(*this); return; }
+    }
+    if (const MemberAccess *m = dynamic_cast<const MemberAccess *>(&e)) { address(m->object()); return; }
+    if (dynamic_cast<const StrLit *>(&e) != nullptr) return;
+    if (dynamic_cast<const Call *>(&e) != nullptr || dynamic_cast<const Conditional *>(&e) != nullptr) {
+        e.accept(*this);
+        return;
+    }
+    forced_++;
+    e.accept(*this);
+    forced_--;
+}
+
+void LocalScan::visit(const Assign &n) {
+    const Var *v = dynamic_cast<const Var *>(&n.target());
+    if (v != nullptr && v->isLocal() && n.type() != nullptr && !n.type()->isStructOrUnion() && v->type() != nullptr &&
+        v->type()->size(target_) == n.type()->size(target_) && v->type()->isFloating() == n.type()->isFloating())
+        note(*v, 1);
+    else
+        address(n.target());
+    n.value().accept(*this);
+}
+
+void LocalScan::visit(const Unary &n) {
+    if (n.op() == '&') { address(n.operand()); return; }
+    n.operand().accept(*this);
+}
+
+void LocalScan::visit(const Postfix &n) {
+    const Var *v = dynamic_cast<const Var *>(&n.target());
+    if (v != nullptr && v->isLocal() && v->type() != nullptr && n.type() != nullptr &&
+        v->type()->size(target_) == n.type()->size(target_) && v->type()->isFloating() == n.type()->isFloating())
+        note(*v, 2);
+    else
+        address(n.target());
+}
+
+void LocalScan::visit(const Call &n) {
+    hasCall = true;
+    if (n.args().size() > maxArgs) maxArgs = n.args().size();
+    if (n.callee() != nullptr) n.callee()->accept(*this);
+    else if (returnsTwiceName(n.name())) returnsTwice = true;
+    for (const ExprPtr &a : n.args()) a->accept(*this);
+}
+
+void LocalScan::visit(const While &n) {
+    hasLoop = true;
+    depth_++;
+    n.cond().accept(*this);
+    n.body().accept(*this);
+    depth_--;
+}
+
+void LocalScan::visit(const For &n) {
+    hasLoop = true;
+    if (n.init()) n.init()->accept(*this);
+    depth_++;
+    if (n.cond()) n.cond()->accept(*this);
+    if (n.step()) n.step()->accept(*this);
+    n.body().accept(*this);
+    depth_--;
+}
+
+void LocalScan::visit(const DoWhile &n) {
+    hasLoop = true;
+    depth_++;
+    n.body().accept(*this);
+    n.cond().accept(*this);
+    depth_--;
 }

@@ -116,6 +116,12 @@ public:
 
     virtual void functionBegin(const std::string &name, bool exported) = 0;
     virtual void prologue(int frameSize) = 0;
+    // **The registers the function keeps its locals in, which its caller owns** (1.30), said before the prologue,
+    // which pushes them under the saved rbp and says so in the unwind data: an even count, so that rbp stays a whole
+    // number of 16s above them. The frame's slots lie below them (Optimizer::frameBias), and the epilogue pops them.
+    virtual void calleeSaves(const std::vector<std::string> &) {}
+    // 1.30: the next instruction at a multiple of `bytes` (a power of two), the gap filled with no-operations
+    virtual void alignCode(int) {}
     virtual void functionEnd(const std::string &name) = 0;
 
     virtual void fileEntry(int, const std::string &) {}
@@ -154,6 +160,8 @@ public:
     void location(int file, int line, int column) override;
     void functionBegin(const std::string &name, bool exported) override;
     void prologue(int frameSize) override;
+    void calleeSaves(const std::vector<std::string> &regs) override { saves_ = regs; }
+    void alignCode(int bytes) override;
     void functionEnd(const std::string &name) override;
     void globl(const std::string &name) override;
     void textSection() override;
@@ -170,6 +178,7 @@ public:
 
 protected:
     std::string &o_;
+    std::vector<std::string> saves_;    // calleeSaves, for the prologue that follows
     void op(const Op &x);
 };
 

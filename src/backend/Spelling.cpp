@@ -41,6 +41,12 @@ void GnuSpelling::ins(const std::string &m, const Op &a, const Op &b) {
 
 void GnuSpelling::defLabel(const std::string &l) { o_ += l; o_ += ":\n"; }
 
+void GnuSpelling::alignCode(int bytes) {
+    int p = 0;
+    while ((1 << p) < bytes) p++;
+    o_ += "\t.p2align " + std::to_string(p) + "\n";
+}
+
 void GnuSpelling::functionBegin(const std::string &name, bool exported) {
     if (exported) globl(name);
     textSection();
@@ -50,6 +56,15 @@ void GnuSpelling::functionBegin(const std::string &name, bool exported) {
 void GnuSpelling::prologue(int frameSize) {
     ins("push", reg("%rbp"));
     ins("mov", reg("%rsp"), reg("%rbp"));
+    // the general registers pushed; the XMM ones (Microsoft's convention in an ELF object) saved under them
+    std::vector<std::string> xmms;
+    for (const std::string &r : saves_) {
+        if (r.compare(0, 4, "%xmm") == 0) xmms.push_back(r);
+        else ins("push", reg(r));
+    }
+    saves_.clear();
+    if (!xmms.empty()) ins("sub", imm(static_cast<int>(16 * xmms.size())), reg("%rsp"));
+    for (std::size_t k = 0; k < xmms.size(); k++) ins("movaps", reg(xmms[k]), mem(static_cast<long long>(16 * k), "%rsp"));
     if (frameSize > 0) ins("sub", imm(frameSize), reg("%rsp"));
 }
 
@@ -142,7 +157,28 @@ void CoffSpelling::prologue(int frameSize) {
     ins("push", reg("%rbp"));
     o_ += "  .seh_pushreg %rbp\n";
     ins("mov", reg("%rsp"), reg("%rbp"));
-    o_ += "  .seh_setframe %rbp, 0\n";
+    // The registers kept for locals (1.30) are pushed under the saved rbp, and the frame is said to be set after
+    // them: rbp is 8 a register above rsp there, which is where an unwinder takes rsp back to before it pops them.
+    // The XMM registers among them are saved under the pushes, 16 bytes each: an allocation of their own, the frame
+    // said to be set after it, and each save at its offset from there (see MasmSpelling::functionEnd).
+    std::vector<std::string> xmms;
+    std::size_t pushed = 0;
+    for (const std::string &r : saves_) {
+        if (r.compare(0, 4, "%xmm") == 0) { xmms.push_back(r); continue; }
+        ins("push", reg(r));
+        o_ += "  .seh_pushreg " + r + "\n";
+        pushed++;
+    }
+    if (!xmms.empty()) {
+        ins("sub", imm(static_cast<int>(16 * xmms.size())), reg("%rsp"));
+        o_ += "  .seh_stackalloc " + std::to_string(16 * xmms.size()) + "\n";
+    }
+    o_ += "  .seh_setframe %rbp, " + std::to_string(8 * pushed + 16 * xmms.size()) + "\n";
+    for (std::size_t k = 0; k < xmms.size(); k++) {
+        ins("movaps", reg(xmms[k]), mem(static_cast<long long>(16 * k), "%rsp"));
+        o_ += "  .seh_savexmm " + xmms[k] + ", " + std::to_string(16 * k) + "\n";
+    }
+    saves_.clear();
     if (frameSize > 0) {
         if (frameSize >= kStackProbeFrom) {
             // a page or more: probed, as cl does (Spelling.h)

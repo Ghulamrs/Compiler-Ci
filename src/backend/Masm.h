@@ -21,6 +21,8 @@ public:
     void defLabel(const std::string &l) override;
     void functionBegin(const std::string &name, bool exported) override;
     void prologue(int frameSize) override;
+    void calleeSaves(const std::vector<std::string> &regs) override { saves_ = regs; }
+    void alignCode(int bytes) override;
     void functionEnd(const std::string &name) override;
 
     void globl(const std::string &name) override;
@@ -56,6 +58,8 @@ private:
     bool debug_ = false;
     std::string function_;
     int frameSize_ = 0;         // the frame the function being written allocated, for its unwind codes
+    std::vector<std::string> saves_;   // the registers its prologue pushes under rbp (calleeSaves, 1.30), for the same
+    std::vector<std::string> xmms_;    // the XMM registers among them, which it saves under the pushes
     std::string unwind_;        // every function's .pdata and .xdata, which the preamble writes
 
     std::string pending_;

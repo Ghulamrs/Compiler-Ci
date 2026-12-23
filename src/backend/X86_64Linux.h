@@ -104,6 +104,112 @@ private:
     int inlineBase_ = 0;
     int inlineAt_ = 0;     // where the caller's frame ends: the leaf's frame starts there
     bool inPlace_ = false;
+    // **Locals in registers at -O1 and -O2** (1.30): the most used whole-number and pointer locals whose address is
+    // never formed (LocalScan) live in the registers a callee preserves - rbx and r12 to r15, and rsi and rdi where
+    // Microsoft's convention preserves them - for the whole function, each holding its variable as the accumulator
+    // would: extended to 64 bits as its type says. None in a function that touches volatile storage, takes `...`,
+    // calls setjmp or holds an asm line; and none of a leaf's walked in place of its call.
+    std::map<int, const char *> regOf_;        // frame offset -> the register
+    std::vector<std::string> saved_;           // what the prologue pushes: those, made an even count
+    void alignLoop() override;
+    void alignAfterLoop() override { alignLoop(); }
+    // **Loops that take several elements a turn** (-O2; see loopAhead): what the function's locals are used for
+    // (planRegisters' scan), and the loop being written.
+    std::map<int, LocalUse> uses_;
+    bool planned_ = false;
+    struct VecEnv { std::map<int, const Expr *> args; const VecEnv *outer = nullptr; };
+    struct VecElem { bool ok = false; std::string array; const Type *elem = nullptr; long long off = 0; };
+    struct Vec {
+        int iOff = 0, sOff = 0;
+        bool reduce = false, hasStore = false, emit = false;
+        int kind = 0;                               // 0 four ints, 1 four floats, 2 two doubles
+        int depth = 0;
+        std::string storeArray;
+        long long storeOff = 0;
+        int shift = 0;                              // elements ahead of the counter: the second turn of a pair
+        std::vector<std::string> arrays;
+        std::map<std::string, std::string> base;    // an array's name -> the register its address is in
+        std::string idx;
+    };
+    Vec *vec_ = nullptr;
+    void loopAhead(const For &n) override;
+    bool loopInFull(const For &n) override;
+    bool vecLoop(const For &n, bool write);
+    bool stepsByOne(const Expr &step, int offset) const;
+    int frameBias_ = 0;                     // what the prologue pushed below rbp: every local's slot is that much lower
+    std::map<int, long long> constOf_;      // a counter's slot -> its value in the turn being written (loopInFull)
+    bool wholeConst(const Expr &e, long long &v) const;
+    bool castConst(const Expr &e, long long &v) const;
+    VecElem vecElement(const Expr &e, const VecEnv *env) const;
+    bool vecNote(const VecElem &el);
+    bool vecInvariant(const Var &var, int d);
+    bool vecConstant(const Expr &e, std::string &label16);
+    bool vecExpr(const Expr &e, int d, const VecEnv *env);
+    void planRegisters(const Function &fn);
+    const char *regFor(const Var &v) const;
+    std::map<std::string, const char *> globalReg_;   // a global array's address kept in one, loaded by the prologue
+    // **`float` and `double` locals in XMM registers at -O1 and -O2** (after 1.30), under the same conditions as the
+    // whole-number ones and not under -g (gride-dbg reads the general registers only, so a debugged local stays in
+    // its slot). Microsoft's convention preserves xmm6 to xmm15: the prologue saves those used under the pushed
+    // registers and says so in the unwind data (Spelling::calleeSaves). System V preserves none: there a function
+    // has them (xmm8 to xmm15) only where nothing in it is called - a leaf, or one whose calls are all walked in
+    // place or written as instructions; sqrt's rare call to the library has them put in their slots round it.
+    struct XmmLocal { const char *reg; bool single; };
+    std::map<int, XmmLocal> xmmOf_;            // frame offset -> the register
+    std::vector<std::string> savedXmm_;        // those the prologue saves (Microsoft's convention)
+    bool fnVolatile_ = false;                  // the function touches volatile storage: no operand read in place
+    const char *xmmFor(const Var &v) const;
+    bool callsOut(const Function &fn) const;
+    void parkXmm(bool store);
+    int mathKind(const Call &n) const;
+    // **Constants in read-only data**: a float or a double an instruction names (`mulsd k(%rip), %xmm0`), and the
+    // 16-byte masks of fabs and of a negation; written once each, after the last function.
+    std::map<std::string, std::string> pool_;                      // bytes and alignment -> label
+    std::vector<std::pair<std::string, std::string> > poolOrder_;  // label, bytes (the alignment is the size, to 16)
+    std::string pooled(const void *bytes, int size);
+    std::string pooledScalar(const Type *t, long double v);
+    void emitPool();
+    struct Leaf {
+        bool isImm = false;
+        long long imm = 0;
+        const char *reg = nullptr;
+        bool full = false;
+        bool ok(int width) const { return isImm || (reg != nullptr && (full || width == 4)); }
+    };
+    Leaf leafOf(const Expr &e) const;
+    Op leafOp(const Leaf &l, int width) const;
+    struct Mode {
+        bool ok = false;
+        const Expr *baseExpr = nullptr;
+        const char *baseReg = nullptr;
+        const Var *baseGlobal = nullptr;    // a global array as the base, with indexExpr: see emitMode
+        const Expr *indexExpr = nullptr;
+        const char *indexReg = nullptr;
+        int scale = 1;
+        long long disp = 0;
+    };
+    Mode modeOf(const Expr &lvalue) const;
+    Mode modeOfPointer(const Expr &pointer) const;
+    std::string emitMode(const Mode &m);
+    // **A floating operand an instruction can name**: a local in an XMM register, a constant, a variable in memory,
+    // or an lvalue whose address is a mode with at most one part to work out, and that part whole numbers only -
+    // so working it out into rax leaves the XMM registers as they are.
+    struct FSrc {
+        int kind = 0;               // 0 none, 1 register, 2 a label (constant or global), 3 frame slot, 4 a mode
+        const char *reg = nullptr;
+        std::string label;
+        long long disp = 0;
+        Mode mode;
+        std::string at;
+    };
+    FSrc floatSource(const Expr &e);
+    bool floatConstant(const Expr &e, long double &v) const;
+    Op floatOperand(FSrc &s);
+    void genFloatCompare(const Binary &n, const Op &x, bool xIsRegister);
+    void loadFrom(const Type *t, const Op &at);
+    void storeTo(const Type *t, const Op &at);
+    void canonicaliseIn(const Type *t, const char *r);
+    bool assignInPlace(const Var &v, const char *r, const Expr &value);
     bool inlinable(const Function &fn) const;
     const Function *inlineTarget(const Call &n) const;
     void walkInPlace(const Call &n, const Function &fn);

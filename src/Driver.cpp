@@ -197,7 +197,55 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // is honoured on the C6747 - f's code goes into that section, as TI's cl6x puts it, and its unwind entry into
 // .c6xabi.exidx:<sect> - where it was ignored with a warning. A command file then places it: `.text:fast > 0xC1000000`.
 // DATA_SECTION is still ignored and said; so is CODE_SECTION on Windows. cases\pragmasection.c.
-const char *cc1Version() { return "1.29"; }
+// 1.30 (2026-12-22, the user after Fable 5.2's report of 2026-12-21: registers, at once): **locals in registers** at -O1
+// and -O2. A local of a word or less (x86-64: eight bytes or less, not floating) whose address nothing takes lives in a
+// register for the whole function - rbx, rsi, rdi, r12-r15 on Windows (pushed after rbp, named in the unwind data and in
+// CodeView as S_LOCAL + S_DEFRANGE_REGISTER, so gride-dbg shows them); A10-A13 and B10-B13 on the C6747, saved with the
+// frame, and A16-A23 and B16-B23 in a function that calls nothing (left out of the .dwtag lines: no frame slot is theirs).
+// The address of a global array a loop names is kept the same way (C6747: at -O1). Operands that are constants or such
+// locals are named by the instruction, `p[i]` is one address ([rbx+rsi*4], *+A10[A11]), `v = v op x` works on the
+// register, a loop is tested at its bottom on x86-64. On the C6747 the scheduler then pipelines the counted loops (-O2),
+// which it could not while the counter was in memory. Kept in memory as before: a local whose address is taken, a
+// struct, an array, and every local of a function that touches volatile storage, is variadic, has an asm statement or
+// calls setjmp; -O0 is unchanged. What may be volatile is asked more closely: a name read in the initialiser of a volatile
+// declaration is not one (`volatile Kernel run = kernels[i].run;` had cost every function with a loop on i its scheduling).
+// A division by a power of two is shifts on both targets, and on x86-64 at -O2 without -g a loop's first instruction
+// is put at a multiple of 16 (a quicksort ran at half speed with a compare and its jump across a 32-byte block's end).
+// cases\regs30a.c, regs30b.c, at all three levels on both targets.
+// 1.31 (2026-12-22, the user: "more on c90 optimization or acceleration (-O2)"; Fable 5.2). x86-64: float and double locals
+// in XMM registers (Windows xmm6-xmm15, saved and named in the unwind data; System V xmm8-xmm15 in a function whose
+// calls are none or sqrt's own, parked round those) and floating constants in read-only data; at -O2 without -g a
+// counted loop over global arrays - a sum of whole numbers, or one element stored - is written a second time ahead
+// of itself with SSE2, eight elements a turn (whole numbers and element-by-element floating arithmetic only: no
+// floating sum is ever reordered), a for loop of 2 to 16 constant turns is written out, a function starts on a
+// sixteen-byte line; an index's constant part is a displacement; a signed remainder by a power of two has no idiv;
+// a value pushed while the rest of an expression is worked out waits in r11, r9 or r8 where those are free; a call
+// by name reads and leaves neither rax (Microsoft's ABI), r10 nor r11. -O0 is unchanged; under -g the vector loops,
+// the XMM locals and the alignment stay off (gride-dbg reads the general registers only). cases\fast31xa.c to
+// fast31xd.c, at all three levels on both targets; fast31xe.c (each loop shape in a function of its own, fourteen
+// lengths: elements that depend on each other, the same store by another name, a function in place that reads what
+// the loop stores) and fast31xf.c (loops written out with goto, break and a changed counter; floats in registers
+// round longjmp; repeats across a store; extensions) as cl prints them. GRIDE's masm must be 1.2 for the loops.
+// 1.31 as well (2026-12-22, Fable 5.2): **the C6747 at -O1 and -O2**, measured against
+// TI's cl6x 8.2.2 on speed\kernels.c. The backend: a double or long long local lives in an aligned pair of the saved or
+// leaf registers (A11:A10), a float in one; a global array's address is kept in a register at -O2 as well; a function
+// that calls nothing, saves nothing and names no A15 has no frame; a function that calls keeps the callee's word in its
+// frame, so a call without stack arguments moves no stack pointer; an operand waits for a call in the other operand in
+// a saved register no local took, and one such register keeps the return address (B3 is still stored in the frame for
+// the unwinder). The scheduler it shares with cpp11 (C6xSched.cpp, C6xPipe.cpp - cpp11's C6747 code changes with it):
+// a switch's short arms are predicated in place of its branches, and the tests of the arms left go one a cycle, each
+// branch in the delay slots of the one before; `[P] B L; arm; L:` is the arm under !P; a first block that ends in a
+// branch to the epilogue returns by `[P] B B3` before the frame is made; a call whose arguments take cycles is a branch
+// with them in its slots; `*+base[i]` in a loop is a stepped pointer, a register that holds a symbol stands for it when
+// two accesses are told apart, a counter nothing reads is summed before the kernel, and the body's units are balanced
+// across the two sides; an `if` with no else is its statement under the test. -O0 is unchanged, and so is every
+// function that touches volatile storage, is variadic, has an asm statement or is an interrupt routine; one that calls
+// setjmp keeps 1.30's frame and locals, and the scheduler's call and return passes still go over it. cases\fast31ta.c
+// to fast31te.c, at all three levels on both targets (fast31tb's wadd and wadd32: a carry loop whose predicated write
+// the pipeliner once took for the end of a value). cpp11 with this scheduler is 2.11. The x86-64 cases run on the C6747
+// too, and fast31xa found one more there at -O2: a float stored from A4 a cycle after the next turn's double sum had
+// put its low word in it (C6xPipe.cpp, the copies a renamed register needs).
+const char *cc1Version() { return "1.31"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }

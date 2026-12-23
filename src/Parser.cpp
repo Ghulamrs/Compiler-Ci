@@ -3953,11 +3953,23 @@ void Parser::collectVolatileNames() {
     std::vector<bool> region(1, false);
     std::vector<std::size_t> names;
     bool marked = false, afterClose = false;
+    // 1.30: what an initialiser names is read, not declared - `volatile Kernel run = kernels[i].run;` gave `kernels`
+    // and `i`, and every function with a loop on `i` lost its scheduling (and now its registers) to it. From an `=`
+    // outside brackets to the `,` that ends the initialiser the names are passed over.
+    bool initialiser = false;
+    int depth = 0;
     for (std::size_t k = 0; k < tokens_.size() && tokens_[k].kind != TokenKind::End; k++) {
         const Token &t = tokens_[k];
         if (t.kind == TokenKind::Keyword && t.text == "volatile") { marked = true; continue; }
-        if (t.kind == TokenKind::Ident) { names.push_back(k); continue; }
-        if (t.kind != TokenKind::Punct || !(t.is(";") || t.is("{") || t.is("}"))) continue;
+        if (t.kind == TokenKind::Ident) { if (!initialiser) names.push_back(k); continue; }
+        if (t.kind != TokenKind::Punct) continue;
+        if (t.is("(") || t.is("[")) { depth++; continue; }
+        if (t.is(")") || t.is("]")) { if (depth > 0) depth--; continue; }
+        if (t.is("=") && depth == 0) { initialiser = true; continue; }
+        if (t.is(",") && depth == 0) { initialiser = false; continue; }
+        if (!(t.is(";") || t.is("{") || t.is("}"))) continue;
+        initialiser = false;
+        depth = 0;
         const bool take = marked || region.back() || afterClose;
         if (take) for (std::size_t n : names) volatileNames_.insert(tokens_[n].text);
         names.clear();

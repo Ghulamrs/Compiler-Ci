@@ -150,6 +150,7 @@ const char *ptrFor(int bytes) {
     case 2: return "WORD PTR ";
     case 4: return "DWORD PTR ";
     case 8: return "QWORD PTR ";
+    case 16: return "XMMWORD PTR ";
     default: return "";
     }
 }
@@ -202,18 +203,31 @@ const Rule kRules[] = {
     { "setp", "setp", 0 }, { "setnp", "setnp", 0 },
 
     { "movsd", "movsd", 8 }, { "movss", "movss", 4 },
-    { "movapd", "movapd", 0 }, { "movaps", "movaps", 0 },
-    { "sqrtsd", "sqrtsd", 0 }, { "andpd", "andpd", 0 },          // sqrt and fabs as instructions (2026-12-20)
-    { "movd", "movd", 0 },
-    { "addsd", "addsd", 0 }, { "subsd", "subsd", 0 },
-    { "mulsd", "mulsd", 0 }, { "divsd", "divsd", 0 },
-    { "addss", "addss", 0 }, { "subss", "subss", 0 },
-    { "mulss", "mulss", 0 }, { "divss", "divss", 0 },
-    { "ucomisd", "ucomisd", 0 }, { "ucomiss", "ucomiss", 0 },
-    { "pxor", "pxor", 0 }, { "xorpd", "xorpd", 0 }, { "xorps", "xorps", 0 },
+    { "movapd", "movapd", 16 }, { "movaps", "movaps", 16 },
+    { "sqrtsd", "sqrtsd", 8 }, { "andpd", "andpd", 16 },         // sqrt and fabs as instructions (2026-12-20)
+    { "movd", "movd", 4 },
+    // loops that take four elements a turn (X86_64Linux::loopAhead)
+    { "movdqu", "movdqu", 16 }, { "movdqa", "movdqa", 16 }, { "movups", "movups", 16 },
+    { "paddd", "paddd", 16 }, { "psubd", "psubd", 16 }, { "pmaddwd", "pmaddwd", 16 }, { "pmuludq", "pmuludq", 16 },
+    { "pand", "pand", 16 }, { "pandn", "pandn", 16 }, { "por", "por", 16 },
+    { "pcmpgtd", "pcmpgtd", 16 }, { "pcmpeqd", "pcmpeqd", 16 },
+    { "punpcklbw", "punpcklbw", 16 }, { "punpcklwd", "punpcklwd", 16 }, { "punpckldq", "punpckldq", 16 },
+    { "punpcklqdq", "punpcklqdq", 16 },
+    { "psrad", "psrad", 0 }, { "psrld", "psrld", 0 }, { "pslld", "pslld", 0 },
+    { "psrlq", "psrlq", 0 }, { "psllq", "psllq", 0 }, { "psrldq", "psrldq", 0 },
+    { "addps", "addps", 16 }, { "subps", "subps", 16 }, { "mulps", "mulps", 16 }, { "divps", "divps", 16 },
+    { "addpd", "addpd", 16 }, { "subpd", "subpd", 16 }, { "mulpd", "mulpd", 16 }, { "divpd", "divpd", 16 },
+    // an operand in memory is said at its width: a constant in read-only data, a variable, an element
+    { "addsd", "addsd", 8 }, { "subsd", "subsd", 8 },
+    { "mulsd", "mulsd", 8 }, { "divsd", "divsd", 8 },
+    { "addss", "addss", 4 }, { "subss", "subss", 4 },
+    { "mulss", "mulss", 4 }, { "divss", "divss", 4 },
+    { "ucomisd", "ucomisd", 8 }, { "ucomiss", "ucomiss", 4 },
+    { "pxor", "pxor", 16 }, { "xorpd", "xorpd", 16 }, { "xorps", "xorps", 16 },
     { "cvtsi2sdq", "cvtsi2sd", 8 }, { "cvtsi2ssq", "cvtsi2ss", 8 },
     { "cvttsd2si", "cvttsd2si", 0 }, { "cvttss2si", "cvttss2si", 0 },
-    { "cvtss2sd", "cvtss2sd", 0 }, { "cvtsd2ss", "cvtsd2ss", 0 },
+    { "cvtss2sd", "cvtss2sd", 4 }, { "cvtsd2ss", "cvtsd2ss", 8 },
+    { "andps", "andps", 16 },
 };
 
 const Rule *ruleFor(const std::string &m) {
@@ -307,6 +321,12 @@ MasmSpelling::Rendered MasmSpelling::render(const Op &x) {
     case Op::Mem: {
 
         std::string t = "[" + std::string(x.text.substr(1));
+        // 1.30: `%base,%index,scale` is [base+index*scale]
+        const std::size_t comma = t.find(',');
+        if (comma != std::string::npos) {
+            const std::size_t second = t.find(',', comma + 1);
+            t = t.substr(0, comma) + "+" + t.substr(comma + 2, second - comma - 2) + "*" + t.substr(second + 1);
+        }
         if (x.hasDisp && x.disp != 0) {
             if (x.disp < 0) t += std::to_string(x.disp);
             else            t += "+" + std::to_string(x.disp);
@@ -383,6 +403,10 @@ void MasmSpelling::defLabel(const std::string &l) {
     pending_ = mangle(l);
 }
 
+void MasmSpelling::alignCode(int bytes) {
+    if (seg_ == Code) o_ += "ALIGN " + std::to_string(bytes) + "\n";
+}
+
 void MasmSpelling::functionBegin(const std::string &name, bool exported) {
     inFunction_ = true;
     function_ = name;
@@ -413,6 +437,22 @@ void MasmSpelling::prologue(int frameSize) {
     o_ += "$LNpush$" + m + ":\n";
     o_ += "  mov rbp, rsp\n";
     o_ += "$LNfp$" + m + ":\n";
+    // 1.30: the registers kept for locals, pushed under the saved rbp - see functionEnd for what the unwind data says
+    // The XMM registers among them come last in the list (xmms_): saved under the pushes, 16 bytes each.
+    xmms_.clear();
+    while (!saves_.empty() && saves_.back().compare(0, 4, "%xmm") == 0) { xmms_.insert(xmms_.begin(), saves_.back()); saves_.pop_back(); }
+    for (std::size_t i = 0; i < saves_.size(); i++) {
+        o_ += "  push " + saves_[i].substr(1) + "\n";
+        o_ += "$LNsave" + std::to_string(i) + "$" + m + ":\n";
+    }
+    if (!xmms_.empty()) {
+        o_ += "  sub rsp, "; appendNum(o_, static_cast<int>(16 * xmms_.size())); o_ += '\n';
+        o_ += "$LNxalloc$" + m + ":\n";
+        for (std::size_t i = 0; i < xmms_.size(); i++) {
+            o_ += "  movaps XMMWORD PTR [rsp+" + std::to_string(16 * i) + "], " + xmms_[i].substr(1) + "\n";
+            o_ += "$LNxsave" + std::to_string(i) + "$" + m + ":\n";
+        }
+    }
     if (frameSize >= kStackProbeFrom) {
         // a page or more: probed, as cl does (Spelling.h)
         o_ += "  mov eax, "; appendNum(o_, frameSize); o_ += '\n';
@@ -457,13 +497,41 @@ void MasmSpelling::functionEnd(const std::string &name) {
         alloc = "  DB $LNalloc$" + m + beg + ", 17\n  DD " + std::to_string(frameSize_) + "\n";
         slots += 3;
     }
+    // **The registers pushed under rbp** (1.30): UWOP_PUSH_NONVOL each, and UWOP_SET_FPREG said at the last of them
+    // with the frame offset 8 a register (an even count: the offset is in 16s) - so an unwinder takes rsp back to
+    // the last register pushed, whatever the body has pushed or _alloca taken since, pops them, then rbp. The `mov
+    // rbp, rsp` itself ran before the pushes; inside the prologue, before the last push, rsp is still the frame.
+    // **The XMM registers saved under them**: the 16 bytes each are an allocation of their own (UWOP_ALLOC_SMALL,
+    // to 128 bytes: eight registers), the frame is said to be set after it - rbp is then the pushes and that
+    // allocation above rsp, 16 a step - and each save is UWOP_SAVE_XMM128 with its offset from there in 16s, which
+    // is where an unwinder reads them from before it takes rsp back.
+    const std::size_t saved = saves_.size();
+    const std::size_t xmms = xmms_.size();
+    const std::string lastPush = saved == 0 ? "$LNfp$" + m : "$LNsave" + std::to_string(saved - 1) + "$" + m;
+    const std::string lastSave = xmms == 0 ? lastPush : "$LNxalloc$" + m;
+    const std::string prologEnd = frameSize_ > 0 ? "$LNalloc$" + m : xmms == 0 ? lastPush : "$LNxsave" + std::to_string(xmms - 1) + "$" + m;
+    slots += static_cast<int>(saved) + (xmms == 0 ? 0 : 1 + 2 * static_cast<int>(xmms));
     u += ".xdata SEGMENT READONLY ALIGN(8) 'DATA'\n";
     u += "$unwind$" + m + " DB 1\n";
-    u += std::string("  DB ") + (frameSize_ > 0 ? "$LNalloc$" : "$LNfp$") + m + beg + "\n";
+    u += std::string("  DB ") + prologEnd + beg + "\n";
     u += "  DB " + std::to_string(slots) + "\n";
-    u += "  DB 5\n";
+    u += "  DB " + std::to_string((saved / 2 + xmms) * 16 + 5) + "\n";
     u += alloc;
-    u += "  DB $LNfp$" + m + beg + ", 3\n";
+    for (std::size_t i = xmms; i-- > 0;) {
+        u += "  DB $LNxsave" + std::to_string(i) + "$" + m + beg + ", " + std::to_string(std::atoi(xmms_[i].c_str() + 4) * 16 + 8) + "\n";
+        u += "  DW " + std::to_string(i) + "\n";
+    }
+    u += "  DB " + lastSave + beg + ", 3\n";
+    if (xmms != 0) u += "  DB $LNxalloc$" + m + beg + ", " + std::to_string(((16 * xmms - 8) / 8) * 16 + 2) + "\n";
+    xmms_.clear();
+    for (std::size_t i = saved; i-- > 0;) {
+        static const char *const kNames[] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                              "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+        int number = 0;
+        for (int k = 0; k < 16; k++) if (saves_[i].substr(1) == kNames[k]) number = k;
+        u += "  DB $LNsave" + std::to_string(i) + "$" + m + beg + ", " + std::to_string(number * 16) + "\n";
+    }
+    saves_.clear();
     u += "  DB $LNpush$" + m + beg + ", 80\n";
     if (slots % 2 != 0) u += "  DW 0\n";
     u += ".xdata ENDS\n\n";

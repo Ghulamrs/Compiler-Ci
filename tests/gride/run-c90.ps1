@@ -60,6 +60,10 @@
 #   semicolon26  c90 1.26: a ';' on its own at file scope - what an empty macro leaves of `INIT_STRA(...);` - built
 #   header28  c90 1.28: a C library function called undeclared has its header named - memcpy <string.h>, abs <stdlib.h>;
 #             the program's own (ours) is still "declare it, or include its header" (header28.c)
+#   regs30    c90 1.30, locals in registers, at -O0, -O1 and -O2 on both targets: regs30a.c (integer, pointer, char and
+#             short locals, parameters in registers and on the stack, addresses taken, setjmp, recursion) and regs30b.c
+#             (structs by value, bit-fields, every index type, loops left every way, compound assignment, calls through
+#             pointers, a variadic function, _alloca, division by powers of two), each as cl prints it
 #   pragmasection  DATA_SECTION and CODE_SECTION ignored with a warning that says where the object goes instead - the
 #             section c90 gives it, which the linker command file places - and not that every section is in one memory
 # A program that cannot be started ("Access is denied" - the machine's antivirus) or that has gone after its build is
@@ -170,6 +174,32 @@ foreach ($target in "windows", "tms6747") {
         Say ($b.Code -eq 0) "$target review18 $($lv): built" $b.Text
         if ($b.Code -eq 0) { $got = Program (Join-Path $w "review18$lv$ext"); Say ($got -eq (Expected "review18")) "$target review18 $($lv): as cl's" "got: $got" }
     }
+    # fast31t: the C6747 at -O1 and -O2 (after 1.30) - doubles, long longs and floats in register pairs (a); loops of
+    # every trip count, read-backs, strides, scans, switches, calls and recursion (b); switches and chains of tests (c);
+    # calls, returns and functions with no frame (d); assignments under an `if` with no else, in loops (e); and one
+    # written apart from the work, as cl prints it: switches with arms that fall through and return, ifs whose test
+    # changes what is tested, more doubles and long longs than pairs, calls among calls, fabs, setjmp, carry loops (f);
+    # loops that keep a double, a float, a long long and an int at once - pairs and single registers side by side in
+    # the pipelined loops, where a float was stored a cycle after a double's low word had landed on it (g) - at all
+    # three levels
+    foreach ($name in "fast31ta", "fast31tb", "fast31tc", "fast31td", "fast31te", "fast31tf", "fast31tg") { foreach ($lv in "-O0", "-O1", "-O2") {
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "$name.c"), "-o", (Join-Path $w "$name$lv$ext")))
+        Say ($b.Code -eq 0) "$target $name $($lv): built" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "$name$lv$ext"); Say ($got -eq (Expected $name)) "$target $name $($lv): as cl's" "got: $got" }
+    } }
+    # regs30: locals in registers (1.30), at all three levels
+    foreach ($name in "regs30a", "regs30b") { foreach ($lv in "-O0", "-O1", "-O2") {
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "$name.c"), "-o", (Join-Path $w "$name$lv$ext")))
+        Say ($b.Code -eq 0) "$target $name $($lv): built" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "$name$lv$ext"); Say ($got -eq (Expected $name)) "$target $name $($lv): as cl's" "got: $got" }
+    } }
+    # fast31x: x86-64's faster code after 1.30 (float and double locals in registers; small functions in place; loops
+    # several elements a turn), at all three levels, each as cl /Od prints it
+    foreach ($name in @(Get-ChildItem (Join-Path $cases "fast31x*.c") | ForEach-Object { $_.BaseName })) { foreach ($lv in "-O0", "-O1", "-O2") {
+        $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "$name.c"), "-o", (Join-Path $w "$name$lv$ext")))
+        Say ($b.Code -eq 0) "$target $name $($lv): built" $b.Text
+        if ($b.Code -eq 0) { $got = Program (Join-Path $w "$name$lv$ext"); Say ($got -eq (Expected $name)) "$target $name $($lv): as cl's" "got: $got" }
+    } }
     # frontend20, at both levels, with a file of tables alone
     foreach ($lv in "-O0", "-O2") {
         $b = Run $c90 ($arch + @("-nologo", $lv, (Join-Path $cases "frontend20.c"), (Join-Path $cases "frontend20tab.c"), "-o", (Join-Path $w "frontend20$lv$ext")))

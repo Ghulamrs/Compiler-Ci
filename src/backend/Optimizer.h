@@ -114,6 +114,22 @@ public:
     std::size_t written() const { return written_; }
     // Whether the function returns a second word in rdx: a ret reads rdx only then.
     void returnUsesRdx(bool yes) { rdxLive_ = yes; }
+    // Whether the function returns anything in rax: one that returns a float, a double or nothing does not, and
+    // what a comparison left there before its branch is then nobody's to read.
+    void returnUsesRax(bool yes) { raxLive_ = yes; }
+    // **Locals in registers** (1.30). The walker names every frame slot as the parser laid it out, under rbp; with
+    // registers pushed under the saved rbp the slots lie that much lower, and every operand `-k(%rbp)` written while
+    // the bias stands is moved down by it - the one place all of them pass. `preserved`: the registers a return
+    // must leave as the caller had them, beyond the ABI's own - rsi and rdi where they hold a local.
+    void frameBias(int bytes) { bias_ = bytes; }
+    void preserved(unsigned mask) { preserved_ = mask; }
+    // The registers a call by name neither reads nor keeps: rax, r10 and r11 under Microsoft's ABI, r10 and r11
+    // under System V's (where al counts a variadic call's vector registers).
+    void callIgnores(unsigned mask) { callIdle_ = mask; }
+    void calleeSaves(const std::vector<std::string> &regs) override { interrupt(); under_->calleeSaves(regs); }
+    void alignCode(int bytes) override { event([this, bytes]() { under_->alignCode(bytes); }); }
+    // The canonical number of a register's name, or -1 (the passes' own numbering: 0 rax, 1 rbx, ...).
+    static int canonical(const std::string &name);
 
     void prologue(int frameSize) override;
     void ins(const std::string &m) override;
@@ -170,6 +186,11 @@ private:
     unsigned initLive_ = 0;
     bool initFlags_ = false;
     bool rdxLive_ = true;
+    bool raxLive_ = true;
+    int bias_ = 0;
+    unsigned preserved_ = 0;
+    unsigned callIdle_ = 0;
+    void place(IrOp &o) const { if (bias_ != 0 && o.kind == Op::Mem && o.hasDisp && o.disp < 0 && o.text == "%rbp") o.disp -= bias_; }
     // The semantics, with the function's own facts applied.
     void semantics(IrIns &x) const;
 
@@ -205,7 +226,11 @@ private:
     bool renameThroughPair();
     bool foldCompareBranch();
     bool dropDeadDefs();
+    bool dropRepeats();
     bool moveSourceReads();
     bool propagateCopies();
+    bool dropHalfExtensions();
+    bool foldLoads();
+    void dropJumpsToNext();
     void shorten();
 };

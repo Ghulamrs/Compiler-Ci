@@ -1,0 +1,18 @@
+over_calls 2680.040
+fibd 13.326
+many 88.125
+compare 124771 129818 96940 193370
+nans 194
+steps 4312.500
+mixed 9722.428
+addressed 148.375
+jumps 80.500
+round_jump 436.750
+with_alloca 37.250
+leafs 430.367
+roots_and_signs -10153.143
+fold.a 12.178
+fold.b 0.888
+fold.n 13
+globals 772.208
+gd3 4.000

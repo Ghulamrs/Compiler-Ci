@@ -317,6 +317,17 @@ struct Describer {
     void read(const IrOp &o, bool fixed) {
         if (o.kind != Op::Reg && o.kind != Op::Mem && o.kind != Op::Ind) return;
         int w;
+        // 1.30: `base,index,scale` - both registers read, and neither one a rename may spell (no operand names it alone)
+        const std::size_t comma = o.kind == Op::Mem ? o.text.find(',') : std::string::npos;
+        if (comma != std::string::npos) {
+            const std::size_t second = o.text.find(',', comma + 1);
+            const int base = regLookup(o.text.substr(0, comma), w);
+            const int index = second == std::string::npos ? -1 : regLookup(o.text.substr(comma + 1, second - comma - 1), w);
+            if (base < 0 || index < 0) { bad = true; return; }
+            s.use |= bit(base) | bit(index);
+            s.fixed |= bit(base) | bit(index);
+            return;
+        }
         int r = regLookup(o.text, w);
         if (r == -2) return;
         if (r < 0) { bad = true; return; }
@@ -337,6 +348,10 @@ struct Describer {
         if (w == 8 || w == 4) {
             s.def |= bit(r);
             if (isDst && !alsoRead) { s.dstReg = r; s.dstWidth = w; }
+        } else if (w == 16 && isDst && !alsoRead) {
+            // An XMM register a move writes: its low element whole, which is all scalar code reads of it, and all
+            // of it where the move is a packed one. (dstReg stays -1: no pass renames one.)
+            s.def |= bit(r);
         } else {
             // A part write keeps the rest of the register, so it reads it.
             s.part |= bit(r);
@@ -621,11 +636,14 @@ void Optimizer::ins(const std::string &m) {
 
 void Optimizer::ins(const std::string &m, const Op &a) {
     IrIns i; i.m = m; i.operands = 1; i.a = IrOp::from(a);
+    place(i.a);
     add(std::move(i));
 }
 
 void Optimizer::ins(const std::string &m, const Op &a, const Op &b) {
     IrIns i; i.m = m; i.operands = 2; i.a = IrOp::from(a); i.b = IrOp::from(b);
+    place(i.a);
+    place(i.b);
     add(std::move(i));
 }
 
@@ -687,6 +705,28 @@ void Optimizer::semantics(IrIns &x) const {
         x.sem.use &= ~bit(kRdx);
         x.sem.fixed &= ~bit(kRdx);
     }
+    if (x.sem.cls == IrSem::Ret && !raxLive_) {
+        x.sem.use &= ~bit(kRax);
+        x.sem.fixed &= ~bit(kRax);
+    }
+    if (x.sem.cls == IrSem::Ret) {
+        x.sem.use |= preserved_;
+        x.sem.fixed |= preserved_;
+    }
+    // A call of a function by its name reads nothing from the registers the ABI gives it nothing in, and leaves
+    // nothing of theirs: what stood in them before it is nobody's. (Not __chkstk, which takes rax and keeps it.)
+    if (x.sem.cls == IrSem::Call && callIdle_ != 0 && x.operands == 1 && x.a.kind == Op::Lbl &&
+        x.a.text.find("chkstk") == std::string::npos) {
+        x.sem.use &= ~callIdle_;
+        x.sem.fixed &= ~callIdle_;
+        x.sem.def |= callIdle_;
+    }
+}
+
+int Optimizer::canonical(const std::string &name) {
+    int width;
+    const int r = regLookup(name, width);
+    return r >= 0 ? r : -1;
 }
 
 void Optimizer::flow() {
@@ -752,6 +792,7 @@ void Optimizer::flush() {
         pending_.clear();
     }
     if (level_ >= 1 && !chunks_.empty()) {
+        dropJumpsToNext();
         connect();
         for (int round = 0; round < 2; round++) {
             flow();
@@ -793,7 +834,10 @@ void Optimizer::optimize() {
         if (foldCompareBranch()) { changed = true; compact(); analyse(); }
         if (moveSourceReads())   { changed = true; compact(); analyse(); }
         if (dropDeadDefs())      { changed = true; compact(); analyse(); }
-        if (propagateCopies()){ changed = true; compact(); }
+        if (dropRepeats())       { changed = true; compact(); analyse(); }
+        if (propagateCopies()){ changed = true; compact(); analyse(); }
+        if (dropHalfExtensions()) { changed = true; compact(); analyse(); }
+        if (foldLoads())          { changed = true; compact(); }
         if (!changed) break;
     }
     analyse();
@@ -925,7 +969,9 @@ void Optimizer::peephole() {
 // Forward over the run, with what is known of each register cleared by any
 // write to it.
 bool Optimizer::dropExtensions() {
-    enum { kSext32 = 1, kZext8 = 2, kZext16 = 4 };
+    // (kZext32: the upper half is zero, as every write of a 32-bit name leaves it - `mov %eax, %eax` after one says
+    // nothing new)
+    enum { kSext32 = 1, kZext8 = 2, kZext16 = 4, kZext32 = 8 };
     unsigned char known[kGprCount] = { 0 };
     bool changed = false;
     for (std::size_t i = 0; i < run_.size(); i++) {
@@ -942,6 +988,8 @@ bool Optimizer::dropExtensions() {
                     noop = (known[rb] & kZext8) != 0;
                 else if ((x.m == "movzwq" || x.m == "movzwl") && wa == 2)
                     noop = (known[rb] & kZext16) != 0;
+                else if ((x.m == "mov" || x.m == "movl") && wa == 4 && wb == 4)
+                    noop = (known[rb] & kZext32) != 0;
                 if (noop) {
                     x.dead = true;
                     removed_++;
@@ -982,7 +1030,25 @@ bool Optimizer::dropExtensions() {
                 int ra = regLookup(x.a.text, wa);
                 if (ra >= 0 && ra < kGprCount && wa == 8) k = known[ra];
             }
+            if (s.dstWidth == 4) k |= kZext32;
             known[s.dstReg] = k;
+        } else if (s.cls == IrSem::Rmw && x.operands == 2 && x.b.kind == Op::Reg) {
+            // an operation on a 32-bit name: the upper half is zero after it; and a mask or a shift right that
+            // clears bit 31 leaves the register its own sign-extension too
+            int wb;
+            const int rb = regLookup(x.b.text, wb);
+            if (rb >= 0 && rb < kGprCount && wb == 4) {
+                unsigned char k = kZext32;
+                const bool count = x.a.kind == Op::Imm && x.a.immNumeric && !x.a.immNeg;
+                if ((x.m == "and" || x.m == "andl") && count && x.a.uimm < (1ull << 31)) {
+                    k |= kSext32;
+                    if (x.a.uimm < 256) k |= kZext8;
+                    if (x.a.uimm < 65536) k |= kZext16;
+                } else if ((x.m == "shr" || x.m == "shrl") && count && x.a.uimm >= 1 && x.a.uimm < 32) {
+                    k |= kSext32;
+                }
+                known[rb] = k;
+            }
         }
     }
     return changed;
@@ -1058,6 +1124,8 @@ bool Optimizer::fuseLeas() {
 // Every use is rewritten to `D+k(%rbp)` and the lea goes, so the slot is
 // reached by its own displacement, which is what lets a later pass see the
 // accesses rather than an address taken where none really is.
+static bool implicitly(const IrIns &x, const IrSem &s, int r);
+
 bool Optimizer::sinkFrameLeas() {
     bool changed = false;
     const std::size_t n = run_.size();
@@ -1083,12 +1151,29 @@ bool Optimizer::sinkFrameLeas() {
                 for (int k = 0; k < x.operands && ok; k++) {
                     const IrOp &o = k == 0 ? x.a : x.b;
                     int w;
-                    if (!namesReg(o, r, w)) continue;
+                    // 1.30: the base of `base,index,scale` too, the index another register
+                    const std::size_t comma = o.kind == Op::Mem ? o.text.find(',') : std::string::npos;
+                    if (comma != std::string::npos) {
+                        const std::size_t second = o.text.find(',', comma + 1);
+                        const bool isBase = regLookup(o.text.substr(0, comma), w) == r;
+                        const bool isIndex = regLookup(o.text.substr(comma + 1, second - comma - 1), w) == r;
+                        if (isIndex) { ok = false; break; }
+                        if (!isBase) continue;
+                    } else if (!namesReg(o, r, w)) continue;
                     if (o.kind != Op::Mem) { ok = false; break; }
                     const long long d = base + (o.hasDisp ? o.disp : 0);
                     if (d > 0x7fffffffLL || d < -0x80000000LL) ok = false;
                 }
                 if (!ok) break;
+                if (implicitly(x, s, r)) {
+                    // named by no operand alone: an indexed operand's base, or it is not ours to move
+                    bool indexed = false;
+                    for (int k = 0; k < x.operands; k++) {
+                        const IrOp &o = k == 0 ? x.a : x.b;
+                        if (o.kind == Op::Mem && o.text.find(',') != std::string::npos) indexed = true;
+                    }
+                    if (!indexed) { ok = false; break; }
+                }
                 uses.push_back(j);
             }
             if (s.def & bit(r)) { dead = true; break; }
@@ -1102,7 +1187,16 @@ bool Optimizer::sinkFrameLeas() {
             for (int k = 0; k < x.operands; k++) {
                 IrOp &o = k == 0 ? x.a : x.b;
                 int w;
-                if (o.kind != Op::Mem || !namesReg(o, r, w)) continue;
+                if (o.kind != Op::Mem) continue;
+                const std::size_t comma = o.text.find(',');
+                if (comma != std::string::npos) {
+                    if (regLookup(o.text.substr(0, comma), w) != r) continue;
+                    o.disp = base + (o.hasDisp ? o.disp : 0);
+                    o.hasDisp = o.disp != 0;
+                    o.text = "%rbp" + o.text.substr(comma);
+                    continue;
+                }
+                if (!namesReg(o, r, w)) continue;
                 o.disp = base + (o.hasDisp ? o.disp : 0);
                 o.hasDisp = o.disp != 0;
                 o.text = "%rbp";
@@ -1134,22 +1228,34 @@ bool Optimizer::pairStack() {
             if (isStackOp(q, "pop")) {
                 int y;
                 if (!isGpr64(q.a, y)) break;
-                if (y == x) {
-                    if (xChanged) break;
+                if (y == x && !xChanged) {
                     p.dead = q.dead = true;
                     removed_ += 2;
-                } else if ((touched & bit(y)) == 0) {
+                } else if (y != x && (touched & bit(y)) == 0) {
                     p.m = "mov"; p.operands = 2; p.b = q.a;
                     q.dead = true;
                     removed_++;
                     refresh(p);
-                } else if (!xChanged) {
+                } else if (y != x && !xChanged) {
                     q.m = "mov"; q.operands = 2; q.b = q.a; q.a = p.a;
                     p.dead = true;
                     removed_++;
                     refresh(q);
                 } else {
-                    break;
+                    // Both are written between (`table[(c ^ b) & 255] ^ (c >> 8)`): the value waits in a register
+                    // that nothing between touches and nothing afterwards reads - r11, r9 or r8, no call's and no
+                    // local's between a push and its pop. Two moves for a store and a load of the stack.
+                    static const int spare[] = { 11, 9, 8 };
+                    int z = -1;
+                    for (int r : spare)
+                        if (z < 0 && r != x && r != y && (touched & bit(r)) == 0 && (liveOut_[j] & bit(r)) == 0) z = r;
+                    if (z < 0) break;
+                    IrOp zo = p.a;
+                    zo.text = regName(z, 8);
+                    p.m = "mov"; p.operands = 2; p.b = zo;
+                    q.m = "mov"; q.operands = 2; q.b = q.a; q.a = zo;
+                    refresh(p);
+                    refresh(q);
                 }
                 changed = true;
                 break;
@@ -1275,6 +1381,15 @@ bool Optimizer::retargetDefs() {
 static bool implicitly(const IrIns &x, const IrSem &s, int r) {
     if (((s.use | s.def | s.part) & bit(r)) == 0) return false;
     int w;
+    // 1.30: the base or the index of `base,index,scale` is a use no rename spells and no width describes
+    for (int k = 0; k < x.operands; k++) {
+        const IrOp &o = k == 0 ? x.a : x.b;
+        const std::size_t comma = o.kind == Op::Mem ? o.text.find(',') : std::string::npos;
+        if (comma == std::string::npos) continue;
+        const std::size_t second = o.text.find(',', comma + 1);
+        if (regLookup(o.text.substr(0, comma), w) == r) return true;
+        if (second != std::string::npos && regLookup(o.text.substr(comma + 1, second - comma - 1), w) == r) return true;
+    }
     for (int k = 0; k < x.operands; k++)
         if (namesReg(k == 0 ? x.a : x.b, r, w)) return false;
     return true;
@@ -1431,15 +1546,100 @@ bool Optimizer::renameThroughPair() {
 // **A register written and never read.** A move or lea into a general register
 // that nothing reads before it is written again, with no store and no flags
 // anyone wants, does nothing: the walker's post-increment keeps its old value so.
+// **The same computation again, with nothing it reads changed since.** `mov %rdi, %rax ; shl $4, %eax ;
+// movslq %eax, %rax` before a second `a[i * 16 + 1]` leaves in rax what it did before the first, where neither rax
+// nor rdi has been written between - a loop written out turn by turn works its index out once, as cl's does.
+
+// A computation here is a move into a general register from a register or a constant, and the operations on that
+// register that follow it, none of them reading or writing memory or reading the flags. It is remembered until
+// something writes its register or one it read; a call, and anything this table does not know, ends all of them.
+// The repeat goes only where the flags it would have left are not read.
+bool Optimizer::dropRepeats() {
+    struct Seen { int reg; unsigned inputs; std::size_t at, len; };
+    std::vector<Seen> seen;
+    bool changed = false;
+    const std::size_t n = run_.size();
+    std::size_t i = 0;
+    while (i < n) {
+        const IrIns &x = run_[i];
+        if (x.dead) { i++; continue; }
+        std::size_t len = 0;
+        int r = -1;
+        unsigned inputs = 0;
+        const IrSem &xs = x.sem;
+        // (`lea sym(%rip), %r`, an address that is a constant, is one of a single instruction)
+        const bool address = x.m == "lea" && x.operands == 2 && x.a.kind == Op::Rip && x.b.kind == Op::Reg;
+        if (x.operands == 2 && xs.cls == IrSem::Move && !xs.memWrite && !xs.flagsUse && x.b.kind == Op::Reg &&
+            (x.a.kind == Op::Reg || x.a.kind == Op::Imm || address) && xs.dstReg >= 0 && xs.dstReg < kGprCount &&
+            xs.def == bit(xs.dstReg) && xs.part == 0 && !(xs.use & bit(xs.dstReg))) {
+            r = xs.dstReg;
+            inputs = xs.use;
+            len = 1;
+            while (i + len < n && len < 6) {
+                const IrIns &y = run_[i + len];
+                const IrSem &s = y.sem;
+                if (y.dead || s.memWrite || s.flagsUse ||
+                    (s.cls != IrSem::Move && s.cls != IrSem::Rmw && s.cls != IrSem::Unary))
+                    break;
+                if (y.operands == 2 ? !((y.a.kind == Op::Reg || y.a.kind == Op::Imm) && y.b.kind == Op::Reg)
+                                    : !(y.operands == 1 && y.a.kind == Op::Reg))
+                    break;
+                if ((s.def | s.part) != bit(r) || !(s.use & bit(r))) break;
+                inputs |= s.use & ~bit(r);
+                len++;
+            }
+        }
+        unsigned written = xs.def | xs.part;
+        if (len == 1 && !address) len = 0;
+        if (len >= 1) {
+            bool again = false;
+            for (const Seen &k : seen) {
+                if (k.reg != r || k.len != len) continue;
+                bool same = true;
+                for (std::size_t j = 0; j < len && same; j++) {
+                    const IrIns &p = run_[k.at + j], &q = run_[i + j];
+                    same = p.m == q.m && p.operands == q.operands && p.a.same(q.a) && (p.operands < 2 || p.b.same(q.b));
+                }
+                if (same) { again = true; break; }
+            }
+            if (again && !flagsLiveOut_[i + len - 1]) {
+                for (std::size_t j = 0; j < len; j++) { run_[i + j].dead = true; removed_++; }
+                changed = true;
+                i += len;
+                continue;
+            }
+            written = bit(r);
+        } else if (xs.cls == IrSem::Unknown || xs.cls == IrSem::Call || xs.cls == IrSem::Rep || xs.cls == IrSem::Leave ||
+                   xs.cls == IrSem::X87 || xs.cls == IrSem::Div || xs.cls == IrSem::Push || xs.cls == IrSem::Pop) {
+            written = kAll;
+        }
+        for (std::size_t k = seen.size(); k-- > 0;)
+            if ((bit(seen[k].reg) | seen[k].inputs) & written) seen.erase(seen.begin() + static_cast<std::ptrdiff_t>(k));
+        if (len >= 1) {
+            Seen one = { r, inputs, i, len };
+            seen.push_back(one);
+            i += len;
+        } else i++;
+    }
+    return changed;
+}
+
 bool Optimizer::dropDeadDefs() {
     bool changed = false;
     for (std::size_t i = 0; i < run_.size(); i++) {
         IrIns &x = run_[i];
         const IrSem &s = x.sem;
         if (x.dead || s.cls != IrSem::Move || s.memWrite) continue;
-        if (!allocatable(s.dstReg) || x.b.kind != Op::Reg) continue;
+        if (x.b.kind != Op::Reg) continue;
+        int dst = s.dstReg;
+        if (!allocatable(dst)) {
+            // an XMM register a move wrote, and nothing reads before the next one does
+            int w;
+            dst = regLookup(x.b.text, w);
+            if (dst < kXmm0 || !(s.def & bit(dst))) continue;
+        }
         if (s.flagsDef && flagsLiveOut_[i]) continue;
-        if (liveOut_[i] & bit(s.dstReg)) continue;
+        if (liveOut_[i] & bit(dst)) continue;
         x.dead = true;
         removed_++;
         changed = true;
@@ -1699,3 +1899,114 @@ void Optimizer::zero(int n) { interrupt(); under_->zero(n); }
 void Optimizer::dataInt(int size, long long v) { interrupt(); under_->dataInt(size, v); }
 void Optimizer::dataSym(const std::string &sym, long long off) { interrupt(); under_->dataSym(sym, off); }
 void Optimizer::dataBytes(const std::string &bytes) { interrupt(); under_->dataBytes(bytes); }
+
+// ---------------------------------------------------------------------------
+// 1.30: three passes for code whose locals are in registers.
+
+// **A jump to the label that follows it** - the last statement's `return`, an `if`'s end - goes: the chunk falls
+// through. Before the graph is connected, so the graph is of what is left.
+void Optimizer::dropJumpsToNext() {
+    for (std::size_t k = 0; k + 1 < chunks_.size(); k++) {
+        IrChunk &c = chunks_[k];
+        if (c.ins.empty()) continue;
+        IrIns &last = c.ins.back();
+        if (last.m != "jmp" || last.operands != 1 || last.a.kind != Op::Lbl) continue;
+        const IrChunk &next = chunks_[k + 1];
+        if (!next.hasLabel || next.label != last.a.text) continue;
+        for (std::function<void()> &f : last.pre) c.tail.push_back(std::move(f));
+        c.ins.pop_back();
+        removed_++;
+    }
+}
+
+// **A 32-bit value widened to 64 that nobody reads as 64.** `movslq %eax, %rax` and `mov %eax, %eax` after an
+// operation make the accumulator what its type says; where every reader up to the next whole write of the register
+// reads its low half or less - `add %eax, %esi`, `cmp %eax, %ebx`, `mov %eax, m` - the widening does nothing.
+bool Optimizer::dropHalfExtensions() {
+    bool changed = false;
+    const std::size_t n = run_.size();
+    for (std::size_t i = 0; i < n; i++) {
+        IrIns &x = run_[i];
+        if (x.dead || x.operands != 2 || x.a.kind != Op::Reg || x.b.kind != Op::Reg) continue;
+        int wa, wb;
+        const int r = regLookup(x.a.text, wa);
+        if (r < 0 || r >= kGprCount || regLookup(x.b.text, wb) != r || wa != 4) continue;
+        if (!((x.m == "movslq" && wb == 8) || ((x.m == "mov" || x.m == "movl") && wb == 4))) continue;
+        bool ok = false;
+        std::size_t j = i + 1;
+        for (; j < n && j - i <= kScanLimit; j++) {
+            const IrIns &q = run_[j];
+            if (q.dead) continue;
+            const IrSem &s = q.sem;
+            if (s.cls == IrSem::Unknown || s.cls == IrSem::Call || s.cls == IrSem::Ret) break;
+            if (((s.use | s.def | s.part) & bit(r)) == 0) continue;
+            if (implicitly(q, s, r)) break;
+            // every read of r is of its low half or less, and not as an address; a move's destination is no read
+            bool wide = false;
+            for (int o = 0; o < q.operands; o++) {
+                const IrOp &op = o == 0 ? q.a : q.b;
+                int w;
+                if (!namesReg(op, r, w)) continue;
+                if (op.kind != Op::Reg) wide = true;
+                else if ((w > 4 || w == 0) && !((s.cls == IrSem::Move && o == 1) || s.cls == IrSem::Pop)) wide = true;
+            }
+            if (wide) break;
+            // a whole write of r leaves nothing of the upper half the widening made
+            if ((s.def & bit(r)) != 0) { ok = true; break; }
+        }
+        if (!ok && j >= n && n - i <= kScanLimit && (initLive_ & bit(r)) == 0) ok = true;
+        if (!ok) continue;
+        x.dead = true;
+        removed_++;
+        changed = true;
+    }
+    return changed;
+}
+
+// **A load whose only reader is the next instruction** becomes that instruction's memory operand: `movslq m, %rax ;
+// add %eax, %esi` is `add m, %esi`, `movsd m, %xmm1 ; mulsd %xmm1, %xmm0` is `mulsd m, %xmm0`. The reader names the
+// register at the width loaded, as its source, with a register for its other operand, and the register is dead after.
+bool Optimizer::foldLoads() {
+    bool changed = false;
+    for (std::size_t i = 0; i + 1 < run_.size(); i++) {
+        IrIns &l = run_[i];
+        if (l.dead || l.operands != 2 || l.a.kind != Op::Mem || l.b.kind != Op::Reg) continue;
+        int wl;
+        const int r = regLookup(l.b.text, wl);
+        if (r < 0) continue;
+        int width = 0;          // the bytes the load reads
+        bool sse = false, single = false;
+        if (l.m == "movslq" || l.m == "movl" || (l.m == "mov" && wl == 4)) width = 4;
+        else if (l.m == "movq" || (l.m == "mov" && wl == 8)) width = 8;
+        else if (l.m == "movsd" && r >= kXmm0) { width = 8; sse = true; }
+        else if (l.m == "movss" && r >= kXmm0) { width = 4; sse = true; single = true; }
+        else continue;
+        if (r < kGprCount && !allocatable(r)) continue;
+        std::size_t j = i + 1;
+        while (j < run_.size() && run_[j].dead) j++;
+        if (j >= run_.size()) continue;
+        IrIns &x = run_[j];
+        if (x.operands != 2 || x.a.kind != Op::Reg || x.b.kind != Op::Reg) continue;
+        int wa, wb;
+        if (regLookup(x.a.text, wa) != r) continue;
+        const int other = regLookup(x.b.text, wb);
+        if (other < 0 || other == r) continue;
+        static const char *const kInt[] = { "add", "sub", "and", "or", "xor", "imul", "cmp" };
+        static const char *const kDouble[] = { "addsd", "subsd", "mulsd", "divsd", "ucomisd" };
+        static const char *const kSingle[] = { "addss", "subss", "mulss", "divss", "ucomiss" };
+        bool known = false;
+        if (!sse) { for (const char *m : kInt) if (x.m == m) known = true; if (wa != width || wb != width) known = false; }
+        else if (single) { for (const char *m : kSingle) if (x.m == m) known = true; }
+        else { for (const char *m : kDouble) if (x.m == m) known = true; }
+        if (!known) continue;
+        if (liveOut_[j] & bit(r)) continue;
+        const IrOp was = x.a;
+        x.a = l.a;
+        refresh(x);
+        if (x.sem.cls == IrSem::Unknown) { x.a = was; refresh(x); continue; }
+        l.dead = true;
+        removed_++;
+        changed = true;
+    }
+    return changed;
+}
