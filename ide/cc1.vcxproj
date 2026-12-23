@@ -25,7 +25,7 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <!-- **The output follows the solution that builds it.** Its own, ide\cc1.sln (or
-       none), keeps build\<config>\; any other - RIDE.sln - puts c90.exe beside the rest of
+       none), keeps build\<config>\; any other - GRIDE3.sln - puts c90.exe beside the rest of
        that solution's programs, which is where the editor looks. The objects stay here. -->
   <PropertyGroup>
     <OutDir Condition="'$(SolutionName)'=='cc1' Or '$(SolutionDir)'=='' Or '$(SolutionDir)'=='*Undefined*'">$(ProjectDir)build\$(Configuration)\</OutDir>

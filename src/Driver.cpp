@@ -245,7 +245,12 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // the pipeliner once took for the end of a value). cpp11 with this scheduler is 2.11. The x86-64 cases run on the C6747
 // too, and fast31xa found one more there at -O2: a float stored from A4 a cycle after the next turn's double sum had
 // put its low word in it (C6xPipe.cpp, the copies a renamed register needs).
-const char *cc1Version() { return "1.31"; }
+// 1.32 (2026-12-23, from GRIDE1 at its c26dc5d, with cpp11 2.12): the scheduler c90 shares does not give a value's first
+// register another name past a branch whose target reads it - `a && b && a` as a value returned the first test's
+// result from its first exit on the C6747 at -O1 and -O2 up to 1.30. 1.31's schedules do not meet it, and its own
+// cases and kernels.c are compiled to the code 1.31 wrote; the guard is there for the schedule that would.
+// cases\audit\tested_again.c (audit.tsv, va8).
+const char *cc1Version() { return "1.32"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
@@ -453,7 +458,7 @@ static int runTool(const std::string &command) {
 }
 
 // Only where the tool was asked for by name, as Visual Studio's ml64 and link are: a tool named by
-// its path - RIDE's own masm and link - was found and ran, and its messages above are the answer.
+// its path - the project's own masm and link - was found and ran, and its messages above are the answer.
 static void noteWindowsToolchain(const std::string &command) {
     if (!hostIsWindows()) return;
     const std::string::size_type start = command.find_first_not_of("\" ");
@@ -559,7 +564,7 @@ static bool distinctOutputs(const char *program, const std::vector<std::string> 
     return true;
 }
 
-// A file beside this program - RIDE lays asm6x.exe beside c90.exe - or
+// A file beside this program - GRIDE lays asm6x.exe beside c90.exe - or
 // nothing, when argv[0] was a bare name found on PATH.
 static std::string besideProgram(const std::string &program, const char *leaf) {
     std::size_t slash = program.find_last_of("/\\");
@@ -600,7 +605,7 @@ std::string Driver::tiLinker() const {
 
 // The linker command file lnk6x needs: one flat memory for the C6747 and
 // every section the compilers and TI's runtime write placed in it - as the
-// file RIDE and VM6747's tests link with does. **1.21 (C19): a 1 MB stack, as the IDE's plan gives, in a range of
+// file VM6747's tests link with does. **1.21 (C19): a 1 MB stack, as the IDE's plan gives, in a range of
 // its own, the first megabyte of RAM** - 16 KB was too little for `int a[5000]` in two frames, and the stack, which
 // lay above .bss, grew down into the program's data without a word; at the bottom an overflow leaves RAM and
 // faults. The range is what puts it there: lnk6x, GRIDE's and TI's, lays the sections of one range out by size, the

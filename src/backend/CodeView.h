@@ -2,7 +2,7 @@
 
 // **CodeView, the debug information Microsoft's tools read**, written as assembly
 // text for clang's COFF assembler on x86_64-windows (-masm=gnu -g). link.exe /DEBUG
-// makes a PDB of it, and cdb, WinDbg and RIDE's Debug tab read that.
+// makes a PDB of it, and cdb, WinDbg and the IDE's debugger read that.
 
 // It is Dwarf.cpp's counterpart and is fed the same DwarfFunction, DwarfGlobal,
 // Local and Type information. Two sections: `.debug$S` holds the symbols and the

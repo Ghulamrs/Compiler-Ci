@@ -1876,7 +1876,7 @@ void Optimizer::location(int file, int line, int column) {
 void Optimizer::blockLabel(const std::string &l) {
     debugMark([this, l]() { under_->defLabel(l); });
 }
-// **-g's marks wait for the instruction after them** and ride on it (IrIns::pre): an event began a chunk, and -g one
+// **-g's marks wait for the instruction after them** and go with it (IrIns::pre): an event began a chunk, and -g one
 // at every statement, so the passes saw less under -g than without it.
 void Optimizer::debugMark(std::function<void()> f) {
     written_++;

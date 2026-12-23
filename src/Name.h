@@ -2,7 +2,7 @@
 
 // **The program's name, once**: what it calls itself in messages and temporary
 // files, and the prefix of every variable it reads (C90_AS, C90_LD, ...). The
-// Makefile's PROGRAM and RIDE's tools/make-projects.py spell it the same.
+// Makefile's PROGRAM spells it the same.
 
 #include <string>
 
