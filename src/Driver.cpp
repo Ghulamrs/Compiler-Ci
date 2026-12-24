@@ -250,7 +250,10 @@ void Driver::standardIncludeDirectory(const std::string &argv0) {
 // result from its first exit on the C6747 at -O1 and -O2 up to 1.30. 1.31's schedules do not meet it, and its own
 // cases and kernels.c are compiled to the code 1.31 wrote; the guard is there for the schedule that would.
 // cases\audit\tested_again.c (audit.tsv, va8).
-const char *cc1Version() { return "1.32"; }
+// 1.33 (2026-12-23, with cpp11 2.13): the C6747 scheduler c90 shares reads the stretch between two labels for its free
+// registers once for the runs in it, not once for each: a switch of 16,384 labels written in C took 209 seconds at
+// -O2, now 5. Its cases and kernels.c are compiled to the code 1.32 wrote.
+const char *cc1Version() { return "1.33"; }
 
 // The line printed before each compile and by --version. `-nologo` omits it.
 const char *Driver::bannerLine() { return "©2026 G. R. Akhtar - ISO C 90"; }
